@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -69,6 +70,29 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	}
 	return PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}
 }
+
+// ===== CUSTOM START: gateway_busy retry =====
+const gatewayBusyWaitSeconds = 5
+
+func isGatewayBusy(err *types.NewAPIError) bool {
+	return err != nil && err.StatusCode == http.StatusServiceUnavailable && err.GetErrorCode() == "gateway_busy"
+}
+
+// DecideAttemptRetry applies the HTTP relay's per-request busy limit only after
+// the normal policy has checked affinity, pins, error rewrites and retry budget.
+func (p *RetryParam) DecideAttemptRetry(channelID int, err *types.NewAPIError) PolicyDecision {
+	decision := DecideRelayRetry(p.Ctx, err, common.RetryTimes-p.GetRetry())
+	if decision.Action != "retry" || !isGatewayBusy(err) {
+		return decision
+	}
+	if p.busyChannelID != 0 || p.Ctx.Writer.Written() || p.Ctx.Request.Context().Err() != nil {
+		return PolicyDecision{Action: "stop", Reason: "gateway_busy", Source: "upstream"}
+	}
+	p.busyChannelID = channelID
+	return PolicyDecision{Action: "retry", Reason: "gateway_busy", Source: "upstream"}
+}
+
+// ===== CUSTOM END =====
 
 func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
 	return DecideRelayRetry(c, openaiErr, retryTimes).Action == "retry"

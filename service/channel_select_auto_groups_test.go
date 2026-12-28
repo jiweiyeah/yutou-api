@@ -1,14 +1,21 @@
 package service
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -127,3 +134,108 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, "default", selectedGroup)
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
 }
+
+// ===== CUSTOM START: gateway_busy retry =====
+func TestGatewayBusyRetry(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 3
+	createChannelSelectAutoGroupsChannel(t, db, 101, "vip", "solo")
+	createChannelSelectAutoGroupsChannel(t, db, 102, "default", "solo")
+	createChannelSelectAutoGroupsChannel(t, db, 103, "vip", "shared")
+	createChannelSelectAutoGroupsChannel(t, db, 104, "vip", "shared")
+	model.InitChannelCache()
+
+	for _, tc := range []struct {
+		name, model, after       string
+		id, wantID               int
+		delay                    time.Duration
+		pin, auto, cross, cancel bool
+	}{
+		{name: "only gateway", model: "solo", id: 101, after: "5", wantID: 101, delay: 5 * time.Second},
+		{name: "same priority alternate", model: "shared", id: 103, after: "5", wantID: 104},
+		{name: "same channel pin", model: "shared", id: 103, pin: true, after: "2", wantID: 103, delay: 2 * time.Second},
+		{name: "auto stays in group without permission", model: "solo", id: 101, auto: true, after: "invalid", wantID: 101, delay: 5 * time.Second},
+		{name: "auto allowed failover", model: "solo", id: 101, auto: true, cross: true, wantID: 102},
+		{name: "client cancels during wait", model: "solo", id: 101, cancel: true, delay: time.Second},
+		{name: "long delay returned to client", model: "solo", id: 101, after: "120"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", nil)
+				param := &RetryParam{Ctx: c, TokenGroup: "vip", ModelName: tc.model}
+				if tc.pin {
+					GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: tc.id, RetryMode: dto.PinRetrySameChannel})
+				}
+				if tc.auto {
+					param.TokenGroup = "auto"
+					common.SetContextKey(c, constant.ContextKeyAutoGroup, "vip")
+					common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+					common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+					common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, tc.cross)
+				}
+				resp := &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Retry-After": {tc.after}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Gateway busy; retry later","type":"server_error","code":"gateway_busy"}}`)),
+				}
+				busy := RelayErrorHandler(ctx, resp, false)
+				require.Equal(t, "retry", param.DecideAttemptRetry(tc.id, busy).Action)
+				param.IncreaseRetry()
+				if tc.cancel {
+					time.AfterFunc(time.Second, cancel)
+				}
+				start := time.Now()
+				ch, group, err := param.SelectRelayChannel(busy)
+				assert.Equal(t, tc.delay, time.Since(start))
+				if tc.wantID == 0 {
+					require.ErrorIs(t, err, busy)
+					assert.Nil(t, ch)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, ch)
+				assert.Equal(t, tc.wantID, ch.Id)
+				if tc.cross {
+					assert.Equal(t, "default", group)
+					assert.Equal(t, group, common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
+				} else {
+					assert.Equal(t, "vip", group)
+				}
+				assert.Equal(t, "stop", param.DecideAttemptRetry(ch.Id, busy).Action)
+				assert.Equal(t, 503, busy.StatusCode)
+				if tc.after == "5" {
+					assert.Equal(t, 5, types.GetRetryAfterSeconds(busy))
+				}
+			})
+		})
+	}
+}
+
+func TestGatewayBusyRetryPolicy(t *testing.T) {
+	prev := common.RetryTimes
+	common.RetryTimes = 3
+	t.Cleanup(func() { common.RetryTimes = prev })
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	p := &RetryParam{Ctx: c}
+	ordinary := types.WithOpenAIError(types.OpenAIError{Code: "unavailable", Message: "Gateway busy; retry later"}, 503)
+	for range 3 {
+		require.Equal(t, "retry", p.DecideAttemptRetry(101, ordinary).Action)
+		p.IncreaseRetry()
+	}
+	busy := types.WithOpenAIError(types.OpenAIError{Code: "gateway_busy"}, 503)
+	assert.Equal(t, "stop", p.DecideAttemptRetry(101, ordinary).Action)
+	assert.Equal(t, "stop", p.DecideAttemptRetry(101, busy).Action)
+	p.SetRetry(0)
+	otherStatus := types.WithOpenAIError(types.OpenAIError{Code: "gateway_busy"}, 502)
+	assert.Equal(t, "retry", p.DecideAttemptRetry(101, otherStatus).Action)
+	p.IncreaseRetry()
+	assert.Equal(t, "retry", p.DecideAttemptRetry(101, otherStatus).Action)
+	c.Writer.WriteHeaderNow()
+	assert.Equal(t, "stop", p.DecideAttemptRetry(101, busy).Action)
+}
+
+// ===== CUSTOM END =====

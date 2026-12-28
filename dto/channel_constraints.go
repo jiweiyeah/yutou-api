@@ -40,10 +40,16 @@ const (
 	FilterTaskPluginEndpoint ChannelFilterKind = "task_plugin_endpoint"
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
 	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
+	// ===== CUSTOM START: gateway_busy retry =====
+	FilterExcludeChannel ChannelFilterKind = "exclude_channel"
+	// ===== CUSTOM END =====
 )
 
 type ChannelFilter struct {
-	Kind                   ChannelFilterKind
+	Kind ChannelFilterKind
+	// ===== CUSTOM START: gateway_busy retry =====
+	ExcludedChannelID int
+	// ===== CUSTOM END =====
 	RequestPath            string
 	TaskPluginKey          string
 	TaskPluginKeys         []string

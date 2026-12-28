@@ -148,6 +148,13 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	// an "error" object.
 	if oaiError := errResponse.TryToOpenAIError(); oaiError != nil {
 		newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
+		if isGatewayBusy(newApiErr) {
+			seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+			if err != nil || seconds <= 0 {
+				seconds = gatewayBusyWaitSeconds
+			}
+			types.ErrOptionWithRetryAfter(seconds)(newApiErr)
+		}
 		if showBodyWhenFail {
 			newApiErr.Err = buildErrWithBody(newApiErr.Error())
 		}

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -48,6 +50,9 @@ type RetryParam struct {
 	RequestPath  string
 	Retry        *int
 	resetNextTry bool
+	// ===== CUSTOM START: gateway_busy retry =====
+	busyChannelID int // request-local: at most one retry after gateway_busy
+	// ===== CUSTOM END =====
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -75,6 +80,93 @@ func (p *RetryParam) IncreaseRetry() {
 func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
 }
+
+// ===== CUSTOM START: gateway_busy retry =====
+// SelectRelayChannel handles a busy gateway before starting the next HTTP
+// attempt. No channel lock, upstream connection or selection slot is held
+// during the wait. Return the original 503 if the retry cannot proceed.
+func (p *RetryParam) SelectRelayChannel(last *types.NewAPIError) (*model.Channel, string, error) {
+	if p.busyChannelID == 0 || !isGatewayBusy(last) {
+		return CacheGetRandomSatisfiedChannel(p)
+	}
+	c := p.Ctx
+	ctx := c.Request.Context()
+	group := p.TokenGroup
+	if group == "auto" {
+		group = common.GetContextKeyString(c, constant.ContextKeyAutoGroup)
+	}
+	if ctx.Err() != nil || c.Writer.Written() {
+		return nil, group, last
+	}
+	constraints := GetChannelConstraints(c)
+	pin, pinned, _ := constraints.ResolvedPin()
+	if pinned && pin.ChannelId != p.busyChannelID {
+		return nil, group, last
+	}
+	if !pinned {
+		// Exclude the busy gateway before weighting, including when another
+		// channel has the same priority. Never mutate the request's filters.
+		filters := append(slices.Clip(constraints.Filters), dto.ChannelFilter{
+			Kind: dto.FilterExcludeChannel, ExcludedChannelID: p.busyChannelID,
+		})
+		groups := []string{group}
+		start := 0
+		if p.TokenGroup == "auto" && common.GetContextKeyBool(c, constant.ContextKeyTokenCrossGroupRetry) {
+			groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+			start = slices.Index(groups, group)
+			if start < 0 {
+				return nil, group, last
+			}
+		}
+		for i := start; i < len(groups); i++ {
+			ch, err := model.GetRandomSatisfiedChannel(groups[i], p.ModelName, 0, filters)
+			if err != nil || ctx.Err() != nil || c.Writer.Written() {
+				return nil, group, last
+			}
+			if ch == nil || ch.Status != common.ChannelStatusEnabled {
+				continue
+			}
+			if ok, _ := model.ChannelSatisfiesFilters(ch, p.ModelName, filters); !ok {
+				continue
+			}
+			if i > start {
+				common.SetContextKey(c, constant.ContextKeyAutoGroup, groups[i])
+				common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, i)
+				c.Set(ginKeyChannelAffinityRetryOffset, 0)
+				p.SetRetry(0)
+			}
+			return ch, groups[i], nil
+		}
+	}
+
+	// Honor shorter upstream delays, but do not tie up a request or retry
+	// earlier than requested when the gateway asks for more than five seconds.
+	seconds := types.GetRetryAfterSeconds(last)
+	if seconds > gatewayBusyWaitSeconds {
+		return nil, group, last
+	}
+	if seconds <= 0 {
+		seconds = gatewayBusyWaitSeconds
+	}
+	select {
+	case <-ctx.Done():
+		return nil, group, last
+	case <-time.After(time.Duration(seconds) * time.Second):
+	}
+	if ctx.Err() != nil || c.Writer.Written() || !model.IsChannelEnabledForGroupModel(group, p.ModelName, p.busyChannelID) {
+		return nil, group, last
+	}
+	ch, err := model.CacheGetChannel(p.busyChannelID)
+	if err != nil || ch == nil || ch.Status != common.ChannelStatusEnabled {
+		return nil, group, last
+	}
+	if ok, _ := model.ChannelSatisfiesFilters(ch, p.ModelName, constraints.Filters); !ok {
+		return nil, group, last
+	}
+	return ch, group, nil
+}
+
+// ===== CUSTOM END =====
 
 // CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
 // 尝试获取一个满足要求的随机渠道。
