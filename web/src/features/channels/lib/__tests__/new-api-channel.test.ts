@@ -62,13 +62,11 @@ describe('New API channel', () => {
       value: CHANNEL_TYPE_NEW_API,
       label: 'New API',
     })
-    // CUSTOM: 上游把 New API 排在 58 之后，本仓库在 58 与 New API 之间插入了
-    // Kite Delayed(59)/Sub2API(60)，所以 New API 现在排在第 3 位之后。
     expect(
       CHANNEL_TYPE_OPTIONS.findIndex(
         (item) => item.value === CHANNEL_TYPE_NEW_API
       ) + 1
-    ).toBe(CHANNEL_TYPE_OPTIONS.findIndex((item) => item.value === 58) + 3)
+    ).toBe(CHANNEL_TYPE_OPTIONS.findIndex((item) => item.value === 58))
     expect(MODEL_FETCHABLE_TYPES.has(CHANNEL_TYPE_NEW_API)).toBe(true)
     expect(getChannelTypeIcon(CHANNEL_TYPE_NEW_API)).toBe('NewAPI')
     expect(getKeyPromptForType(CHANNEL_TYPE_NEW_API)).toBe(

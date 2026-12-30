@@ -12,6 +12,7 @@ import (
 	openaichannel "github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -72,63 +73,10 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 	}
 }
 
-// applySystemPromptToResponsesRequest injects the channel system prompt into a
-// converted /v1/responses request and returns the request to send upstream. The
-// Responses API carries system-level text in `instructions`, which the chat path
-// has no equivalent for; when the route converted the request into a chat
-// request instead, the prompt is applied with the same rules as the chat path.
-//
-// Adapters return dto.OpenAIResponsesRequest by value, so the caller must use
-// the returned request rather than relying on in-place mutation.
-func applySystemPromptToResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, convertedRequest any) any {
-	if info == nil || info.ChannelSetting.SystemPrompt == "" {
-		return convertedRequest
-	}
-	systemPrompt := info.ChannelSetting.SystemPrompt
-
-	switch request := convertedRequest.(type) {
-	case dto.OpenAIResponsesRequest:
-		applySystemPromptToInstructions(c, info, systemPrompt, &request)
-		return request
-	case *dto.OpenAIResponsesRequest:
-		applySystemPromptToInstructions(c, info, systemPrompt, request)
-		return request
-	case *dto.GeneralOpenAIRequest:
-		applySystemPromptIfNeeded(c, info, request)
-		return request
-	}
-	return convertedRequest
-}
-
-func applySystemPromptToInstructions(c *gin.Context, info *relaycommon.RelayInfo, systemPrompt string, request *dto.OpenAIResponsesRequest) {
-	if len(request.Instructions) == 0 {
-		if b, err := common.Marshal(systemPrompt); err == nil {
-			request.Instructions = b
-		}
-		return
-	}
-	if !info.ChannelSetting.SystemPromptOverride {
-		return
-	}
-	var existing string
-	if err := common.Unmarshal(request.Instructions, &existing); err != nil {
-		if b, marshalErr := common.Marshal(systemPrompt); marshalErr == nil {
-			request.Instructions = b
-		}
-		return
-	}
-	common.SetContextKey(c, constant.ContextKeySystemPromptOverride, true)
-	merged := systemPrompt
-	if trimmed := strings.TrimSpace(existing); trimmed != "" {
-		merged = systemPrompt + "\n" + trimmed
-	}
-	if b, err := common.Marshal(merged); err == nil {
-		request.Instructions = b
-	}
-}
-
 func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request any) (*dto.Usage, *types.NewAPIError) {
-	paramOverrideApplied := false
+	// A chat request takes the outbound plugins and the param override in
+	// chat form, before the conversion.
+	outboundApplied := false
 	if chatRequest, ok := request.(*dto.GeneralOpenAIRequest); ok {
 		chatJSON, err := common.Marshal(chatRequest)
 		if err != nil {
@@ -140,13 +88,17 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 
+		chatJSON, apiErr := requestplugin.Outbound(c, info, chatJSON)
+		if apiErr != nil {
+			return nil, apiErr
+		}
 		if len(info.ParamOverride) > 0 {
 			chatJSON, err = relaycommon.ApplyParamOverrideWithRelayInfo(chatJSON, info)
 			if err != nil {
 				return nil, newAPIErrorFromParamOverride(err)
 			}
-			paramOverrideApplied = true
 		}
+		outboundApplied = true
 
 		var overriddenChatReq dto.GeneralOpenAIRequest
 		if err := common.Unmarshal(chatJSON, &overriddenChatReq); err != nil {
@@ -163,10 +115,10 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	if !ok {
 		return nil, types.NewError(fmt.Errorf("expected OpenAI responses request, got %T", result.Value), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	return relayResponsesRequest(c, info, adaptor, responsesReq, paramOverrideApplied)
+	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied)
 }
 
-func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, paramOverrideApplied bool) (*dto.Usage, *types.NewAPIError) {
+func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, responsesReq *dto.OpenAIResponsesRequest, outboundApplied bool) (*dto.Usage, *types.NewAPIError) {
 	savedRelayMode := info.RelayMode
 	savedRequestURLPath := info.RequestURLPath
 	defer func() {
@@ -181,9 +133,6 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	if err != nil {
 		return nil, newConvertRequestFailedError(c, info, err)
 	}
-	// ===== CUSTOM START: 渠道级系统提示词注入（chat→responses 路径）=====
-	convertedRequest = applySystemPromptToResponsesRequest(c, info, convertedRequest)
-	// ===== CUSTOM END =====
 	relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 
 	jsonData, err := common.Marshal(convertedRequest)
@@ -195,11 +144,20 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	if !paramOverrideApplied && len(info.ParamOverride) > 0 {
-		jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
-		if err != nil {
-			return nil, newAPIErrorFromParamOverride(err)
+	if !outboundApplied {
+		var apiErr *types.NewAPIError
+		if jsonData, apiErr = requestplugin.Outbound(c, info, jsonData); apiErr != nil {
+			return nil, apiErr
 		}
+		if len(info.ParamOverride) > 0 {
+			jsonData, err = relaycommon.ApplyParamOverrideWithRelayInfo(jsonData, info)
+			if err != nil {
+				return nil, newAPIErrorFromParamOverride(err)
+			}
+		}
+	}
+	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+		return nil, apiErr
 	}
 
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)

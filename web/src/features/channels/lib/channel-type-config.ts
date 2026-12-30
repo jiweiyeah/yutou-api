@@ -160,22 +160,9 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
       models: 'Models exposed by this channel',
     },
   },
-  // ===== CUSTOM START: Kite Delayed =====
-  // 默认 base URL 由后端 constant.ChannelBaseURLs[59] 经
-  // GetChannelDefaultBaseURLs 下发，前端不再重复一份。
   59: {
     id: 59,
     name: CHANNEL_TYPES[59],
-    icon: 'openai',
-    validation: {
-      keyFormat: /^ldi_/,
-      keyMinLength: 20,
-    },
-  },
-  // ===== CUSTOM END: Kite Delayed =====
-  60: {
-    id: 60,
-    name: CHANNEL_TYPES[60],
     icon: 'Sub2API',
     hints: {
       baseUrl: 'Sub2API gateway base URL',
@@ -183,9 +170,9 @@ export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
       models: 'Models fetched from upstream /v1/models',
     },
   },
-  61: {
-    id: 61,
-    name: CHANNEL_TYPES[61],
+  60: {
+    id: 60,
+    name: CHANNEL_TYPES[60],
     icon: 'NewAPI',
     hints: {
       baseUrl: 'Base URL is required for this channel type',

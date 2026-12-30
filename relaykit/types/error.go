@@ -40,6 +40,9 @@ type ErrorCode string
 const (
 	ErrorCodeInvalidRequest         ErrorCode = "invalid_request"
 	ErrorCodeSensitiveWordsDetected ErrorCode = "sensitive_words_detected"
+	ErrorCodeRequestRejected        ErrorCode = "request_rejected"
+	ErrorCodeRequestPluginFailed    ErrorCode = "request_plugin_failed"
+	ErrorCodeResponseRejected       ErrorCode = "response_rejected"
 	ErrorCodeViolationFeeGrokCSAM   ErrorCode = "violation_fee.grok.csam"
 
 	// new api error
@@ -88,30 +91,14 @@ const (
 )
 
 type NewAPIError struct {
-	Err        error
-	RelayError any
-	skipRetry  bool
-	// ===== CUSTOM START: 渠道禁用/重试/Retry-After 的细粒度控制 =====
-	// forceRetry lets an adaptor claim "another channel can safely re-answer
-	// this" on an error that also carries skipRetry. skipRetry has a second
-	// meaning in service.ShouldDisableChannel, where it suppresses automatic
-	// channel disabling, so adaptors that rely on that suppression keep it and
-	// set forceRetry on top instead of dropping it.
-	forceRetry          bool
-	autoDisableChannel  bool
-	channelDisableUntil int64
-	retryAfterSeconds   int
-	recordErrorLog      *bool
-	errorType           ErrorType
-	errorCode           ErrorCode
-	StatusCode          int
-	Metadata            json.RawMessage
-	// upstreamBody keeps a truncated copy of the upstream response body. It is
-	// deliberately unexported so it can never be serialized to the downstream
-	// client or persisted into the error log; it is only read by the auto-disable
-	// keyword matching in service.ShouldDisableChannel.
-	upstreamBody string
-	// ===== CUSTOM END =====
+	Err            error
+	RelayError     any
+	skipRetry      bool
+	recordErrorLog *bool
+	errorType      ErrorType
+	errorCode      ErrorCode
+	StatusCode     int
+	Metadata       json.RawMessage
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -170,11 +157,49 @@ func (e *NewAPIError) MaskSensitiveError(upstreamURLs ...string) string {
 	if e.Err == nil {
 		return string(e.errorCode)
 	}
-	errStr := e.Err.Error()
-	if e.errorCode == ErrorCodeCountTokenFailed {
-		return errStr
+	return e.publicMessage(e.Err.Error(), upstreamURLs)
+}
+
+func (e *NewAPIError) publicMessage(message string, upstreamURLs []string) string {
+	if kitutil.IsNetworkError(e.Err) || kitutil.PublicErrorText(message) != message {
+		return kitutil.NetworkErrorMessage
 	}
-	return kitutil.MaskSensitiveInfo(errStr, upstreamURLs...)
+	// Providers can put the address and port in separate metadata fields.
+	// WithOpenAIError also includes that metadata in the formatted message.
+	if len(e.Metadata) != 0 {
+		var detail any
+		if kitutil.Unmarshal(e.Metadata, &detail) != nil || containsNetworkErrorDetail(detail) {
+			return kitutil.NetworkErrorMessage
+		}
+	}
+	if e.errorCode == ErrorCodeCountTokenFailed {
+		return message
+	}
+	return kitutil.MaskSensitiveInfo(message, upstreamURLs...)
+}
+
+func containsNetworkErrorDetail(detail any) bool {
+	switch value := detail.(type) {
+	case string:
+		return kitutil.PublicErrorText(value) != value
+	case []any:
+		for _, item := range value {
+			if containsNetworkErrorDetail(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range value {
+			switch strings.ToLower(key) {
+			case "ip", "hostname", "host", "address", "port":
+				return true
+			}
+			if containsNetworkErrorDetail(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *NewAPIError) MaskSensitiveErrorWithStatusCode(upstreamURLs ...string) string {
@@ -221,8 +246,19 @@ func (e *NewAPIError) ToOpenAIError(upstreamURLs ...string) OpenAIError {
 			Code:    e.errorCode,
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
-		result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
+	result.Message = e.publicMessage(result.Message, upstreamURLs)
+	if result.Message == kitutil.NetworkErrorMessage {
+		result.Metadata = nil
+		result.Param = ""
+	}
+	if kitutil.PublicErrorText(result.Param) != result.Param {
+		result.Param = ""
+	}
+	if kitutil.PublicErrorText(result.Type) != result.Type {
+		result.Type = string(ErrorTypeUpstreamError)
+	}
+	if code := fmt.Sprint(result.Code); kitutil.PublicErrorText(code) != code || containsNetworkErrorDetail(result.Code) {
+		result.Code = ErrorCodeBadResponseStatusCode
 	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)
@@ -240,6 +276,9 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 				Message: e.Error(),
 				Type:    fmt.Sprintf("%v", openAIError.Code),
 			}
+			if containsNetworkErrorDetail(openAIError.Code) {
+				result.Type = string(ErrorTypeUpstreamError)
+			}
 		}
 	case ErrorTypeClaudeError:
 		if claudeError, ok := e.RelayError.(ClaudeError); ok {
@@ -251,8 +290,9 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 			Type:    string(e.errorType),
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
-		result.Message = kitutil.MaskSensitiveInfo(result.Message, upstreamURLs...)
+	result.Message = e.publicMessage(result.Message, upstreamURLs)
+	if kitutil.PublicErrorText(result.Type) != result.Type {
+		result.Type = string(ErrorTypeUpstreamError)
 	}
 	if result.Message == "" {
 		result.Message = string(e.errorType)
@@ -399,93 +439,11 @@ func IsSkipRetryError(err *NewAPIError) bool {
 	return err.skipRetry
 }
 
-// ===== CUSTOM START: 自定义错误字段的访问器 =====
-// IsForceRetryError reports whether an adaptor explicitly asked the relay loop to
-// try another channel for this error, overriding skipRetry.
-func IsForceRetryError(err *NewAPIError) bool {
-	if err == nil {
-		return false
-	}
-
-	return err.forceRetry
-}
-
-func IsChannelAutoDisableError(err *NewAPIError) bool {
-	if err == nil {
-		return false
-	}
-
-	return err.autoDisableChannel
-}
-
-func GetChannelAutoDisableUntil(err *NewAPIError) int64 {
-	if err == nil {
-		return 0
-	}
-	return err.channelDisableUntil
-}
-
-func GetRetryAfterSeconds(err *NewAPIError) int {
-	if err == nil {
-		return 0
-	}
-
-	return err.retryAfterSeconds
-}
-
-// ===== CUSTOM END =====
-
 func ErrOptionWithSkipRetry() NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		e.skipRetry = true
 	}
 }
-
-// ===== CUSTOM START: 渠道级错误改写与跨渠道强制重试的 option =====
-// ErrOptionWithErrorCode replaces the error code reported to the client and used
-// by the retry / auto-disable tables. It exists for channel-level error
-// rewriting, where the upstream code describes the upstream's own framing
-// (e.g. "model_not_available") rather than what actually went wrong.
-func ErrOptionWithErrorCode(code ErrorCode) NewAPIErrorOptions {
-	return func(e *NewAPIError) {
-		e.errorCode = code
-	}
-}
-
-// ErrOptionWithForceRetry marks a skip-retry error as retryable across channels.
-// Use it when skipRetry is needed for something else (typically to keep
-// service.ShouldDisableChannel from banning the channel) but the failure itself
-// leaves no billed work behind, so another channel can answer the same request.
-func ErrOptionWithForceRetry() NewAPIErrorOptions {
-	return func(e *NewAPIError) {
-		e.forceRetry = true
-	}
-}
-
-func ErrOptionWithChannelAutoDisable() NewAPIErrorOptions {
-	return func(e *NewAPIError) {
-		e.autoDisableChannel = true
-	}
-}
-
-func ErrOptionWithChannelAutoDisableUntil(until int64) NewAPIErrorOptions {
-	return func(e *NewAPIError) {
-		e.autoDisableChannel = true
-		if until > 0 {
-			e.channelDisableUntil = until
-		}
-	}
-}
-
-func ErrOptionWithRetryAfter(seconds int) NewAPIErrorOptions {
-	return func(e *NewAPIError) {
-		if seconds > 0 {
-			e.retryAfterSeconds = seconds
-		}
-	}
-}
-
-// ===== CUSTOM END =====
 
 func ErrOptionWithNoRecordErrorLog() NewAPIErrorOptions {
 	return func(e *NewAPIError) {
@@ -498,28 +456,6 @@ func ErrOptionWithStatusCode(statusCode int) NewAPIErrorOptions {
 		e.StatusCode = statusCode
 	}
 }
-
-// ===== CUSTOM START: 保留上游原始错误体，供自动禁用关键词匹配 =====
-// ErrOptionWithUpstreamBody attaches the raw upstream response body to the error.
-// Providers that answer with a non-JSON body would otherwise degrade to a generic
-// "bad response status code N" message and lose every hint about the real failure,
-// which silently defeats the AutomaticDisableKeywords matching.
-func ErrOptionWithUpstreamBody(body string) NewAPIErrorOptions {
-	return func(e *NewAPIError) {
-		e.upstreamBody = body
-	}
-}
-
-// UpstreamBody returns the truncated upstream response body captured for this
-// error, or an empty string when no body was captured.
-func (e *NewAPIError) UpstreamBody() string {
-	if e == nil {
-		return ""
-	}
-	return e.upstreamBody
-}
-
-// ===== CUSTOM END =====
 
 func ErrOptionWithHideErrMsg(replaceStr string) NewAPIErrorOptions {
 	return func(e *NewAPIError) {

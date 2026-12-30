@@ -99,6 +99,10 @@ export function mapStatusDataToConfig(
     displayTokenStatEnabled: data.display_token_stat_enabled as
       | boolean
       | undefined,
+    // ===== CUSTOM START: subscription balance payment visibility =====
+    disableSubscriptionBalancePayment:
+      data.disable_subscription_balance_payment === true,
+    // ===== CUSTOM END =====
     currency,
   }
 }

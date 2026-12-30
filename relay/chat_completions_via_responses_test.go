@@ -22,88 +22,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ===== CUSTOM START: 渠道 system prompt 统一注入的回归测试 =====
-func TestApplySystemPromptToResponsesRequest(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	newInfo := func(prompt string, override bool) *relaycommon.RelayInfo {
-		return &relaycommon.RelayInfo{
-			ChannelMeta: &relaycommon.ChannelMeta{
-				ChannelSetting: dto.ChannelSettings{
-					SystemPrompt:         prompt,
-					SystemPromptOverride: override,
-				},
-			},
-		}
-	}
-
-	// Adapters hand back dto.OpenAIResponsesRequest by value, so the value case
-	// is the one that actually runs in production.
-	instructionsOf := func(t *testing.T, converted any) string {
-		t.Helper()
-		request, ok := converted.(dto.OpenAIResponsesRequest)
-		require.True(t, ok, "expected dto.OpenAIResponsesRequest, got %T", converted)
-		return string(request.Instructions)
-	}
-
-	t.Run("empty instructions get the channel prompt", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		out := applySystemPromptToResponsesRequest(c, newInfo("GUARD", false), dto.OpenAIResponsesRequest{})
-		assert.Equal(t, `"GUARD"`, instructionsOf(t, out))
-		assert.False(t, common.GetContextKeyBool(c, constant.ContextKeySystemPromptOverride))
-	})
-
-	t.Run("existing instructions are kept without override", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		in := dto.OpenAIResponsesRequest{Instructions: json.RawMessage(`"client"`)}
-		out := applySystemPromptToResponsesRequest(c, newInfo("GUARD", false), in)
-		assert.Equal(t, `"client"`, instructionsOf(t, out))
-	})
-
-	t.Run("override prepends to existing instructions", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		in := dto.OpenAIResponsesRequest{Instructions: json.RawMessage(`"client"`)}
-		out := applySystemPromptToResponsesRequest(c, newInfo("GUARD", true), in)
-		assert.Equal(t, `"GUARD\nclient"`, instructionsOf(t, out))
-		assert.True(t, common.GetContextKeyBool(c, constant.ContextKeySystemPromptOverride))
-	})
-
-	t.Run("override replaces blank instructions", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		in := dto.OpenAIResponsesRequest{Instructions: json.RawMessage(`"   "`)}
-		out := applySystemPromptToResponsesRequest(c, newInfo("GUARD", true), in)
-		assert.Equal(t, `"GUARD"`, instructionsOf(t, out))
-	})
-
-	t.Run("pointer requests are handled too", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		out := applySystemPromptToResponsesRequest(c, newInfo("GUARD", false), &dto.OpenAIResponsesRequest{})
-		request, ok := out.(*dto.OpenAIResponsesRequest)
-		require.True(t, ok, "expected *dto.OpenAIResponsesRequest, got %T", out)
-		assert.Equal(t, `"GUARD"`, string(request.Instructions))
-	})
-
-	t.Run("no channel prompt is a no-op", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		in := dto.OpenAIResponsesRequest{Instructions: json.RawMessage(`"client"`)}
-		out := applySystemPromptToResponsesRequest(c, newInfo("", true), in)
-		assert.Equal(t, `"client"`, instructionsOf(t, out))
-	})
-
-	t.Run("chat converted requests fall back to the chat rules", func(t *testing.T) {
-		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		in := &dto.GeneralOpenAIRequest{Messages: []dto.Message{{Role: "user", Content: "hi"}}}
-		out := applySystemPromptToResponsesRequest(c, newInfo("GUARD", true), in)
-		request, ok := out.(*dto.GeneralOpenAIRequest)
-		require.True(t, ok)
-		require.Len(t, request.Messages, 2)
-		assert.Equal(t, "system", request.Messages[0].Role)
-		assert.Equal(t, "GUARD", request.Messages[0].StringContent())
-	})
-}
-
-// ===== CUSTOM END =====
-
 func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	type capturedRequest struct {
 		path string
@@ -289,6 +207,84 @@ func TestTextRequestViaResponsesConvertsClaudeDirectly(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	require.Len(t, response.Content, 1)
 	assert.Equal(t, "ok", response.Content[0].GetText())
+}
+
+func TestTextRequestViaResponsesPreservesFlatCustomTool(t *testing.T) {
+	const flatTool = `{"type":"custom","name":"ApplyPatch","description":"Apply a patch","format":{"type":"grammar","syntax":"lark","definition":"start: \"x\""}}`
+	const flatChoice = `{"type":"custom","name":"ApplyPatch"}`
+
+	type capturedRequest struct {
+		path string
+		body []byte
+	}
+	captured := make(chan capturedRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		captured <- capturedRequest{path: r.URL.Path, body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"resp_1",
+			"object":"response",
+			"status":"completed",
+			"model":"gpt-test",
+			"output":[{"type":"custom_tool_call","id":"ct_1","call_id":"call_1","name":"ApplyPatch","input":"*** Begin Patch\n*** End Patch"}],
+			"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}
+		}`))
+	}))
+	defer server.Close()
+
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	rawBody := []byte(`{"model":"gpt-test","messages":[{"role":"user","content":"edit"}],"tools":[` + flatTool + `],"tool_choice":` + flatChoice + `}`)
+	var ingressReq dto.GeneralOpenAIRequest
+	require.NoError(t, common.UnmarshalNoCopy(rawBody, &ingressReq))
+	// TextHelper deep-copies the ingress request before every attempt.
+	request, err := common.DeepCopy(&ingressReq)
+	require.NoError(t, err)
+
+	info := &relaycommon.RelayInfo{
+		RelayMode:              relayconstant.RelayModeChatCompletions,
+		RelayFormat:            relaytypes.RelayFormatOpenAI,
+		OriginModelName:        "gpt-test",
+		RequestConversionChain: []relaytypes.RelayFormat{relaytypes.RelayFormatOpenAI},
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeOpenAI,
+			ChannelBaseUrl:    server.URL,
+			ApiKey:            "test-key",
+			UpstreamModelName: "gpt-test",
+		},
+	}
+	adaptor := &openaichannel.Adaptor{}
+	adaptor.Init(info)
+
+	usage, apiErr := textRequestViaResponses(c, info, adaptor, request)
+
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 5, usage.TotalTokens)
+
+	upstream := <-captured
+	assert.Equal(t, "/v1/responses", upstream.path)
+	var upstreamReq dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal(upstream.body, &upstreamReq))
+	assert.JSONEq(t, "["+flatTool+"]", string(upstreamReq.Tools))
+	assert.JSONEq(t, flatChoice, string(upstreamReq.ToolChoice))
+
+	var response dto.OpenAITextResponse
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Len(t, response.Choices, 1)
+	toolCalls := response.Choices[0].Message.ParseToolCalls()
+	require.Len(t, toolCalls, 1)
+	assert.Equal(t, dto.CustomType, toolCalls[0].Type)
+	assert.JSONEq(t, `{"name":"ApplyPatch","input":"*** Begin Patch\n*** End Patch"}`, string(toolCalls[0].Custom))
 }
 
 func TestApplySystemPromptIfNeededSkipsToolLoadingMessages(t *testing.T) {

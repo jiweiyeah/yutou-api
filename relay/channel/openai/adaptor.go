@@ -78,17 +78,6 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	if !ok {
 		return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", result.Value)
 	}
-	// OpenAI-compatible upstreams reject assistant messages that contain no
-	// text, reasoning, or tool calls. Keep this final guard because Claude
-	// requests can contain empty content blocks.
-	aiRequest.Messages = removeEmptyAssistantMessages(aiRequest.Messages)
-	// TokenRouter's Kimi compatibility endpoint only recognizes historical
-	// assistant text when content is a string, and uses `reasoning` for prior
-	// thinking. Normalize only this provider/model combination so other
-	// OpenAI-compatible channels keep their original message shapes.
-	if isTokenRouterKimi(info) {
-		aiRequest.Messages = normalizeTokenRouterAssistantMessages(aiRequest.Messages)
-	}
 	//if common.DebugEnabled {
 	//	println(fmt.Sprintf("convert claude to openai request result: %s", common.GetJsonString(aiRequest)))
 	//	// Save request body to file for debugging
@@ -104,143 +93,6 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 		}
 	}
 	return a.ConvertOpenAIRequest(c, info, aiRequest)
-}
-
-func removeEmptyAssistantMessages(messages []dto.Message) []dto.Message {
-	if len(messages) == 0 {
-		return messages
-	}
-
-	filtered := make([]dto.Message, 0, len(messages))
-	for _, message := range messages {
-		if message.Role == "assistant" && !assistantMessageHasPayload(&message) {
-			continue
-		}
-		filtered = append(filtered, message)
-	}
-	return filtered
-}
-
-// isTokenRouterKimi reports whether the request targets TokenRouter's Kimi
-// compatibility endpoint, which needs provider-specific request fixups.
-func isTokenRouterKimi(info *relaycommon.RelayInfo) bool {
-	if info == nil || info.ChannelType != constant.ChannelTypeCustom {
-		return false
-	}
-	return strings.Contains(strings.ToLower(info.ChannelBaseUrl), "api.tokenrouter.com") &&
-		strings.Contains(strings.ToLower(info.UpstreamModelName), "kimi")
-}
-
-// TokenRouter's Kimi endpoint accepts only a three-level reasoning effort scale
-// and rejects every other value with HTTP 400, so the wider OpenAI scale has to
-// be folded onto the levels it understands.
-var tokenRouterReasoningEfforts = map[string]string{
-	"none":    "low",
-	"minimal": "low",
-	"low":     "low",
-	"medium":  "high",
-	"high":    "high",
-	"xhigh":   "max",
-	"max":     "max",
-}
-
-// normalizeTokenRouterReasoningEffort maps a reasoning effort onto TokenRouter's
-// low/high/max scale. Unknown values are passed through untouched so upstream
-// keeps reporting them instead of being silently rewritten.
-func normalizeTokenRouterReasoningEffort(effort string) string {
-	normalized, ok := tokenRouterReasoningEfforts[strings.ToLower(strings.TrimSpace(effort))]
-	if !ok {
-		return effort
-	}
-	return normalized
-}
-
-// isAtriaASI reports whether the request targets Atria's OpenAI-compatible
-// endpoint, whose validator is stricter than the wider OpenAI scale. The check
-// keys on the upstream host instead of the channel type: Advanced Custom (58)
-// channels delegate here with ChannelType rewritten to OpenAI, so a type gate
-// would silently skip the clamp.
-func isAtriaASI(info *relaycommon.RelayInfo) bool {
-	if info == nil {
-		return false
-	}
-	return strings.Contains(strings.ToLower(info.ChannelBaseUrl), "api.atria-asi.ai")
-}
-
-// Atria's chat endpoint accepts only the three lowercase reasoning levels and
-// rejects every other value with HTTP 422, so the wider OpenAI scale has to be
-// folded onto the levels it understands.
-var atriaReasoningEfforts = map[string]string{
-	"none":    "low",
-	"minimal": "low",
-	"low":     "low",
-	"medium":  "medium",
-	"high":    "high",
-	"xhigh":   "high",
-	"max":     "high",
-}
-
-// normalizeAtriaReasoningEffort folds a reasoning effort onto Atria's
-// low/medium/high scale. Unknown values are passed through untouched so
-// upstream keeps reporting them instead of being silently rewritten.
-func normalizeAtriaReasoningEffort(effort string) string {
-	normalized, ok := atriaReasoningEfforts[strings.ToLower(strings.TrimSpace(effort))]
-	if !ok {
-		return effort
-	}
-	return normalized
-}
-
-func normalizeTokenRouterAssistantMessages(messages []dto.Message) []dto.Message {
-	for i := range messages {
-		message := &messages[i]
-		if message.Role != "assistant" {
-			continue
-		}
-
-		// Claude history commonly arrives as [{"type":"text", ...}], but
-		// TokenRouter validates assistant text only when content is a string.
-		if !message.IsStringContent() {
-			content := message.ParseContent()
-			if len(content) > 0 {
-				var text strings.Builder
-				for _, part := range content {
-					if part.Type == dto.ContentTypeText {
-						text.WriteString(part.Text)
-					}
-				}
-				if strings.TrimSpace(text.String()) != "" {
-					message.SetStringContent(text.String())
-				} else {
-					message.SetNullContent()
-				}
-			}
-		}
-
-		if message.Reasoning == nil && strings.TrimSpace(message.GetReasoningContent()) != "" {
-			reasoning := message.GetReasoningContent()
-			message.Reasoning = &reasoning
-		}
-	}
-	return removeEmptyAssistantMessages(messages)
-}
-
-func assistantMessageHasPayload(message *dto.Message) bool {
-	if message == nil {
-		return false
-	}
-	if message.IsStringContent() {
-		return strings.TrimSpace(message.StringContent()) != ""
-	}
-	for _, content := range message.ParseContent() {
-		if content.Type == dto.ContentTypeText && strings.TrimSpace(content.Text) != "" {
-			return true
-		}
-	}
-	if strings.TrimSpace(message.GetReasoningContent()) != "" {
-		return true
-	}
-	return len(message.ParseToolCalls()) > 0
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
@@ -566,20 +418,6 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 			request.Reasoning = nil
 		}
 	}
-
-	// ===== CUSTOM START: 上游厂商专属的推理强度钳制 =====
-	// 上游的推理意图管线产出 canonical effort 之后，再按厂商的窄尺度折叠。
-	// TokenRouter 的 Kimi 端点只认 low/high/max，其余值回 400。
-	if request.ReasoningEffort != "" && isTokenRouterKimi(info) {
-		request.ReasoningEffort = normalizeTokenRouterReasoningEffort(request.ReasoningEffort)
-		info.SetReasoningEffort(request.ReasoningEffort)
-	}
-	// Atria 的 chat 端点只认 low/medium/high，其余值回 422。
-	if request.ReasoningEffort != "" && isAtriaASI(info) {
-		request.ReasoningEffort = normalizeAtriaReasoningEffort(request.ReasoningEffort)
-		info.SetReasoningEffort(request.ReasoningEffort)
-	}
-	// ===== CUSTOM END =====
 
 	capabilities := dto.GetOpenAIChatCapabilities(info.UpstreamModelName, info.ReasoningEffort)
 	if capabilities.UseMaxCompletionTokens {

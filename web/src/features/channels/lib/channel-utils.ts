@@ -52,14 +52,10 @@ export function getChannelTypeIcon(type: number): string {
     7: 'OpenAI', // OhMyGPT
     8: 'OpenAI', // Custom
     58: 'NewAPI', // Advanced Custom
-    // ===== CUSTOM START: 59 让给 Kite Delayed，上游 59-63 顺延一位 =====
-    59: 'OpenAI', // Kite Delayed
-    60: 'Sub2API', // Sub2API
-    61: 'NewAPI', // New API
-    62: 'TaskPlugin', // Task Plugin
-    63: 'Vllm', // vLLM
-    64: 'SGLang', // SGLang
-    // ===== CUSTOM END =====
+    59: 'Sub2API', // Sub2API
+    60: 'NewAPI', // New API
+    62: 'Vllm', // vLLM
+    63: 'SGLang', // SGLang
     3: 'Azure', // Azure
 
     // Anthropic

@@ -21,7 +21,7 @@ import (
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
 	return &taskdto.MidjourneyResponse{
 		Code:        code,
-		Description: desc,
+		Description: common.PublicErrorText(desc),
 	}
 }
 
@@ -60,7 +60,7 @@ func MidjourneyErrorWithStatusCodeWrapper(code int, desc string, statusCode int)
 //}
 
 func ClaudeErrorWrapper(err error, code string, statusCode int) *dto.ClaudeErrorWithStatusCode {
-	text := err.Error()
+	text := common.PublicError(err).Error()
 	lowerText := strings.ToLower(text)
 	if !strings.HasPrefix(lowerText, "get file base64 from url") {
 		if strings.Contains(lowerText, "post") || strings.Contains(lowerText, "dial") || strings.Contains(lowerText, "http") {
@@ -84,23 +84,6 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 	return claudeErr
 }
 
-// ===== CUSTOM START: 保留上游原始错误体，供自动禁用关键词匹配 =====
-// upstreamBodyKeywordLimit caps how much of an upstream error body is retained for
-// auto-disable keyword matching. Error payloads are normally short, but a
-// misbehaving upstream can return a huge document, so only a bounded prefix is kept.
-const upstreamBodyKeywordLimit = 4096
-
-// truncateUpstreamBody bounds the retained upstream body. Truncation is byte based
-// for speed; a cut multi-byte rune at the tail is harmless for keyword matching.
-func truncateUpstreamBody(body string) string {
-	if len(body) <= upstreamBodyKeywordLimit {
-		return body
-	}
-	return body[:upstreamBodyKeywordLimit]
-}
-
-// ===== CUSTOM END =====
-
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
@@ -112,18 +95,6 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 	var errResponse dto.GeneralErrorResponse
 	responseBodyText := string(responseBody)
 	responseBodyPreview := common.LocalLogPreview(responseBodyText)
-	// ===== CUSTOM START: 把原始错误体挂到错误上，供自动禁用关键词匹配 =====
-	// Whatever error shape we build below, attach the raw upstream body so that
-	// auto-disable keyword matching still sees the provider's real reason even when
-	// the payload is not valid JSON (plain text errors used to degrade to a generic
-	// "bad response status code N" and silently escaped every disable rule).
-	// The body is stored apart from Err, so it reaches neither the client nor the log.
-	defer func() {
-		if newApiErr != nil {
-			types.ErrOptionWithUpstreamBody(truncateUpstreamBody(responseBodyText))(newApiErr)
-		}
-	}()
-	// ===== CUSTOM END =====
 	buildErrWithBody := func(message string) error {
 		if message == "" {
 			return fmt.Errorf("bad response status code %d, body: %s", resp.StatusCode, responseBodyText)
@@ -142,25 +113,17 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		return
 	}
 
-	// ===== CUSTOM START: 顶层 message/type/code 形态的上游错误也要识别 =====
-	// General format error (OpenAI, Anthropic, Gemini, etc.). Some providers
-	// return message/type/code at the top level instead of nesting them under
-	// an "error" object.
-	if oaiError := errResponse.TryToOpenAIError(); oaiError != nil {
-		newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
-		if isGatewayBusy(newApiErr) {
-			seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
-			if err != nil || seconds <= 0 {
-				seconds = gatewayBusyWaitSeconds
+	if common.GetJsonType(errResponse.Error) == "object" {
+		// General format error (OpenAI, Anthropic, Gemini, etc.)
+		oaiError := errResponse.TryToOpenAIError()
+		if oaiError != nil {
+			newApiErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
+			if showBodyWhenFail {
+				newApiErr.Err = buildErrWithBody(newApiErr.Error())
 			}
-			types.ErrOptionWithRetryAfter(seconds)(newApiErr)
+			return
 		}
-		if showBodyWhenFail {
-			newApiErr.Err = buildErrWithBody(newApiErr.Error())
-		}
-		return
 	}
-	// ===== CUSTOM END =====
 	message := errResponse.ToMessage()
 	if message == "" {
 		// The body parsed as JSON but carried no usable error message; log the
@@ -237,10 +200,10 @@ func TaskErrorWrapperLocal(err error, code string, statusCode int) *taskdto.Task
 // TaskErrorWrapper masks the upstream addresses of the task channel in network
 // errors; see common.MaskSensitiveInfo.
 func TaskErrorWrapper(err error, code string, statusCode int, upstreamURLs ...string) *taskdto.TaskError {
-	text := err.Error()
-	lowerText := strings.ToLower(text)
+	text := common.PublicError(err).Error()
+	lowerText := strings.ToLower(err.Error())
 	if strings.Contains(lowerText, "post") || strings.Contains(lowerText, "dial") || strings.Contains(lowerText, "http") {
-		common.SysLog(common.LogText("error: %s", text))
+		common.SysLog(common.LogText("error: %s", common.MaskSensitiveInfo(err.Error(), upstreamURLs...)))
 		//text = "请求上游地址失败"
 		text = common.MaskSensitiveInfo(text, upstreamURLs...)
 	}
@@ -262,7 +225,7 @@ func TaskErrorFromAPIError(apiErr *types.NewAPIError) *taskdto.TaskError {
 	}
 	return &taskdto.TaskError{
 		Code:       string(apiErr.GetErrorCode()),
-		Message:    apiErr.Err.Error(),
+		Message:    common.PublicError(apiErr.Err).Error(),
 		StatusCode: apiErr.StatusCode,
 		Error:      apiErr.Err,
 	}

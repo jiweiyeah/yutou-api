@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -18,6 +20,61 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+type openAIStreamOutputProbe struct {
+	Choices []struct {
+		Text  json.RawMessage `json:"text"`
+		Delta struct {
+			Content          json.RawMessage `json:"content"`
+			ReasoningContent json.RawMessage `json:"reasoning_content"`
+			Reasoning        json.RawMessage `json:"reasoning"`
+			ReasoningDetails json.RawMessage `json:"reasoning_details"`
+			Refusal          json.RawMessage `json:"refusal"`
+			ToolCalls        json.RawMessage `json:"tool_calls"`
+			FunctionCall     json.RawMessage `json:"function_call"`
+			Audio            json.RawMessage `json:"audio"`
+			Annotations      json.RawMessage `json:"annotations"`
+			Images           json.RawMessage `json:"images"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+func hasNonEmptyJSONValue(raw json.RawMessage) bool {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte(`""`)) {
+		return false
+	}
+	if len(b) >= 2 && ((b[0] == '[' && b[len(b)-1] == ']') || (b[0] == '{' && b[len(b)-1] == '}')) {
+		return len(bytes.TrimSpace(b[1:len(b)-1])) > 0
+	}
+	return true
+}
+
+// hasOpenAIStreamOutput reports whether an OpenAI Chat Completions or
+// Completions SSE data payload carries generated output rather than role-only,
+// empty-content, keepalive, or usage-only metadata.
+func hasOpenAIStreamOutput(data string) bool {
+	var chunk openAIStreamOutputProbe
+	if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
+		return false
+	}
+	for _, choice := range chunk.Choices {
+		if hasNonEmptyJSONValue(choice.Text) ||
+			hasNonEmptyJSONValue(choice.Delta.Content) ||
+			hasNonEmptyJSONValue(choice.Delta.ReasoningContent) ||
+			hasNonEmptyJSONValue(choice.Delta.Reasoning) ||
+			hasNonEmptyJSONValue(choice.Delta.ReasoningDetails) ||
+			hasNonEmptyJSONValue(choice.Delta.Refusal) ||
+			hasNonEmptyJSONValue(choice.Delta.ToolCalls) ||
+			hasNonEmptyJSONValue(choice.Delta.FunctionCall) ||
+			hasNonEmptyJSONValue(choice.Delta.Audio) ||
+			hasNonEmptyJSONValue(choice.Delta.Annotations) ||
+			hasNonEmptyJSONValue(choice.Delta.Images) {
+			return true
+		}
+	}
+	return false
+}
 
 // 辅助函数
 func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
@@ -137,15 +194,9 @@ func ProcessStreamResponse(streamResponse dto.ChatCompletionsStreamResponse, res
 	return nil
 }
 
-// ===== CUSTOM START: RelayModeUnknown 与 chat 同解析 =====
-// RelayModeUnknown 是 Path2RelayMode 对未映射文本端点的兜底值，目前只有 /v1/messages 会命中。
-// 这类请求在 OpenAI 兼容上游会被转成 chat completions 形态（advancedcustom 的
-// claude_messages_to_openai_chat 转换器同理），响应也是 chat SSE，所以要和
-// RelayModeChatCompletions 一样解析；否则 responseTextBuilder 恒空，上游未回 usage 时
-// completion_tokens 会被本地兜底算成 0（表现为输出 token 不计费）。
 func processTokenData(info *relaycommon.RelayInfo, data string, responseTextBuilder *strings.Builder, toolCount *int) error {
 	switch info.RelayMode {
-	case relayconstant.RelayModeChatCompletions, relayconstant.RelayModeUnknown:
+	case relayconstant.RelayModeChatCompletions:
 		var streamResponse dto.ChatCompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &streamResponse); err != nil {
 			return err

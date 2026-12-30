@@ -22,7 +22,6 @@ For commercial licensing, please contact support@quantumnous.com
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
-
 import type { SystemTask } from '@/features/system-settings/types'
 
 import { SYSTEM_TASK_TYPE_LABEL, TYPE_DISPLAY_ID } from '../constants'
@@ -30,8 +29,9 @@ import { SYSTEM_TASK_TYPE_LABEL, TYPE_DISPLAY_ID } from '../constants'
 function formatDetailValue(value: unknown): string {
   if (value === null || value === undefined) return '-'
   if (typeof value === 'string') return value || '-'
-  if (typeof value === 'number' || typeof value === 'boolean')
+  if (typeof value === 'number' || typeof value === 'boolean') {
     return String(value)
+  }
   return JSON.stringify(value, null, 2)
 }
 

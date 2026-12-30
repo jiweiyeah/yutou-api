@@ -167,12 +167,7 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 			Role: claudeMessage.Role,
 		}
 		if claudeMessage.IsStringContent() {
-			// ===== CUSTOM START: assistant 的空白文本不写入，避免向上游发送空消息 =====
-			stringContent := claudeMessage.GetStringContent()
-			if claudeMessage.Role != "assistant" || strings.TrimSpace(stringContent) != "" {
-				openAIMessage.SetStringContent(stringContent)
-			}
-			// ===== CUSTOM END =====
+			openAIMessage.SetStringContent(claudeMessage.GetStringContent())
 		} else {
 			content, err := claudeMessage.ParseContent()
 			if err != nil {
@@ -180,9 +175,6 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 			}
 			var toolCalls []dto.ToolCallRequest
 			mediaMessages := make([]dto.MediaContent, 0, len(content))
-			// ===== CUSTOM START: 收集 Claude thinking 块，稍后写入 ReasoningContent =====
-			var reasoningContent strings.Builder
-			// ===== CUSTOM END =====
 
 			for blockIndex, mediaMsg := range content {
 				if _, exists := toolNames[mediaMsg.Id]; !exists {
@@ -190,28 +182,12 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				}
 				switch mediaMsg.Type {
 				case "text", "input_text":
-					// ===== CUSTOM START: 跳过 assistant 的空白 text 块 =====
-					text := mediaMsg.GetText()
-					if claudeMessage.Role == "assistant" && strings.TrimSpace(text) == "" {
-						continue
-					}
-					// ===== CUSTOM END =====
 					message := dto.MediaContent{
 						Type:         "text",
-						Text:         text,
+						Text:         mediaMsg.GetText(),
 						CacheControl: mediaMsg.CacheControl,
 					}
 					mediaMessages = append(mediaMessages, message)
-				// ===== CUSTOM START: Claude thinking 块 -> OpenAI ReasoningContent =====
-				case "thinking":
-					if mediaMsg.Thinking == nil || strings.TrimSpace(*mediaMsg.Thinking) == "" {
-						continue
-					}
-					if reasoningContent.Len() > 0 {
-						reasoningContent.WriteString("\n\n")
-					}
-					reasoningContent.WriteString(*mediaMsg.Thinking)
-				// ===== CUSTOM END =====
 				case "image":
 					url := claudeImageSourceURL(mediaMsg.Source)
 					if url == "" {
@@ -294,35 +270,13 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 			if len(toolCalls) > 0 {
 				openAIMessage.SetToolCalls(toolCalls)
 			}
-			// ===== CUSTOM START: thinking 块写入 ReasoningContent =====
-			if reasoningContent.Len() > 0 {
-				reasoning := reasoningContent.String()
-				openAIMessage.ReasoningContent = &reasoning
-			}
-			// ===== CUSTOM END =====
 			if len(mediaMessages) > 0 {
 				openAIMessage.SetMediaContent(mediaMessages)
 			}
 		}
-		// ===== CUSTOM START: 空 assistant 消息（无正文、无 reasoning、无工具调用）不下发 =====
-		hasContent := len(openAIMessage.ParseContent()) > 0
-		if openAIMessage.Role == "assistant" {
-			if openAIMessage.IsStringContent() {
-				hasContent = strings.TrimSpace(openAIMessage.StringContent()) != ""
-			} else {
-				hasContent = false
-				for _, mediaMessage := range openAIMessage.ParseContent() {
-					if mediaMessage.Type == dto.ContentTypeText && strings.TrimSpace(mediaMessage.Text) != "" {
-						hasContent = true
-						break
-					}
-				}
-			}
-		}
-		if hasContent || strings.TrimSpace(openAIMessage.GetReasoningContent()) != "" || len(openAIMessage.ToolCalls) > 0 {
+		if len(openAIMessage.ParseContent()) > 0 || len(openAIMessage.ToolCalls) > 0 {
 			openAIMessages = append(openAIMessages, openAIMessage)
 		}
-		// ===== CUSTOM END =====
 	}
 	for _, result := range unnamedToolResults {
 		*openAIMessages[result.index].Name = toolNames[result.id]

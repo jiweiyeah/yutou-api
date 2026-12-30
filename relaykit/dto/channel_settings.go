@@ -1,20 +1,18 @@
 package dto
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type ChannelSettings struct {
-	// ===== CUSTOM START: 响应模型名开关（我们的自定义）=====
-	ResponseModelName bool `json:"response_model_name,omitempty"`
-	// ===== CUSTOM END =====
 	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool   `json:"force_format,omitempty"`
 	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`
@@ -38,6 +36,13 @@ type ChannelSettings struct {
 	// TLSInsecureSkipVerify accepts upstream certificates that fail
 	// verification, such as self-signed ones, for this channel only.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
+	// NoChargeEmptyFailure refunds a stream the upstream ends without sending
+	// a single event, for upstreams that do not bill such failures. Off keeps
+	// charging the estimate.
+	NoChargeEmptyFailure bool `json:"no_charge_empty_failure,omitempty"`
+	// RequestPlugins lists the request plugin instances the channel binds,
+	// by instance id, in run order.
+	RequestPlugins []string `json:"request_plugins,omitempty"`
 }
 
 // BindsTaskPlugin reports whether the channel is bound to the task plugin,
@@ -135,9 +140,6 @@ type ChannelOtherSettings struct {
 	UpstreamModelUpdateLastRemovedModels  []string              `json:"upstream_model_update_last_removed_models,omitempty"`  // 上次检测到的可删除模型
 	UpstreamModelUpdateIgnoredModels      []string              `json:"upstream_model_update_ignored_models,omitempty"`       // 手动忽略的模型
 	AdvancedCustom                        *AdvancedCustomConfig `json:"advanced_custom,omitempty"`
-	// ===== CUSTOM START: 渠道级上游错误改写 =====
-	ErrorRewrite []ChannelErrorRewriteRule `json:"error_rewrite,omitempty"` // 上游错误改写规则
-	// ===== CUSTOM END =====
 	// OllamaOpenAIChat routes Ollama chat completions to the OpenAI-compatible
 	// /v1/chat/completions endpoint. When unset, chat completions keep using
 	// the native /api/chat protocol.
@@ -146,88 +148,14 @@ type ChannelOtherSettings struct {
 	// rejection. Empty follows the default allow policy. Accepted values:
 	// "", "allow", "safe", "strict".
 	ToolLossPolicy string `json:"tool_loss_policy,omitempty"`
+	// PluginConfig is the config a type-61 channel gives its plugin, checked
+	// against the plugin's meta.channelConfig when the channel is saved.
+	PluginConfig json.RawMessage `json:"plugin_config,omitempty"`
+	// PluginRoutes switches relay routes of a type-61 channel's plugin on or
+	// off, keyed by route (see pluginkit.RelayRouteKey). Only entries that
+	// differ from the route's default are kept.
+	PluginRoutes map[string]bool `json:"plugin_routes,omitempty"`
 }
-
-// ===== CUSTOM START: 渠道级上游错误改写 =====
-// ChannelErrorRewriteRule rewrites an upstream error before it reaches the
-// downstream client.
-//
-// Why this exists: some upstreams report a well-understood condition with a
-// misleading status code and message, and the client has no way to tell the
-// difference. atria-asi, for example, answers an oversized request body with
-// `404 Atria-Dawn-Preview is not supported by TokenPlan` — which reads like a
-// model-availability problem but is really a payload-size gate. Rewriting is
-// configured per channel so the next upstream that does this needs no code
-// change. Rules are evaluated in order and the first match wins.
-type ChannelErrorRewriteRule struct {
-	// Match is a case-insensitive substring of the upstream error message.
-	// It must not be empty: a rule that matches everything would silently hide
-	// every upstream failure on the channel.
-	Match string `json:"match"`
-	// StatusCode replaces the HTTP status code sent to the client.
-	// 0 keeps the upstream status code.
-	StatusCode int `json:"status_code,omitempty"`
-	// Message replaces the client-facing message. Supports the placeholders
-	// {body_bytes}, {body_kb}, {model} and {upstream_message}. Empty keeps the
-	// upstream message.
-	Message string `json:"message,omitempty"`
-	// Code replaces error.code (and error.type on OpenAI-shaped errors).
-	// Empty keeps the upstream code.
-	Code string `json:"code,omitempty"`
-	// SkipRetry stops the relay loop from retrying this error on another key
-	// or channel. Use it when the failure is a property of the request itself,
-	// so every retry is guaranteed to fail the same way and only adds latency.
-	SkipRetry bool `json:"skip_retry,omitempty"`
-}
-
-const (
-	ChannelErrorRewriteMatchLimit   = 512
-	ChannelErrorRewriteMessageLimit = 2048
-	ChannelErrorRewriteCodeLimit    = 64
-)
-
-// Validate checks one rewrite rule. It is called on channel save so a typo is
-// rejected at configuration time instead of silently doing nothing at runtime.
-func (r ChannelErrorRewriteRule) Validate(index int) error {
-	if strings.TrimSpace(r.Match) == "" {
-		return fmt.Errorf("error_rewrite[%d].match is required", index)
-	}
-	if len(r.Match) > ChannelErrorRewriteMatchLimit {
-		return fmt.Errorf("error_rewrite[%d].match is too long (max %d bytes)", index, ChannelErrorRewriteMatchLimit)
-	}
-	if r.StatusCode != 0 && (r.StatusCode < 400 || r.StatusCode > 599) {
-		return fmt.Errorf("error_rewrite[%d].status_code must be 0 or between 400 and 599", index)
-	}
-	if len(r.Message) > ChannelErrorRewriteMessageLimit {
-		return fmt.Errorf("error_rewrite[%d].message is too long (max %d bytes)", index, ChannelErrorRewriteMessageLimit)
-	}
-	if len(r.Code) > ChannelErrorRewriteCodeLimit {
-		return fmt.Errorf("error_rewrite[%d].code is too long (max %d bytes)", index, ChannelErrorRewriteCodeLimit)
-	}
-	return nil
-}
-
-// ValidateErrorRewrite validates every rule and rejects duplicates, which are
-// dead configuration because only the first match is ever applied.
-func (s *ChannelOtherSettings) ValidateErrorRewrite() error {
-	if s == nil || len(s.ErrorRewrite) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(s.ErrorRewrite))
-	for i, rule := range s.ErrorRewrite {
-		if err := rule.Validate(i); err != nil {
-			return err
-		}
-		key := strings.ToLower(strings.TrimSpace(rule.Match))
-		if _, exists := seen[key]; exists {
-			return fmt.Errorf("error_rewrite[%d].match duplicates an earlier rule: %s", i, rule.Match)
-		}
-		seen[key] = struct{}{}
-	}
-	return nil
-}
-
-// ===== CUSTOM END =====
 
 func (s *ChannelOtherSettings) IsOpenRouterEnterprise() bool {
 	if s == nil || s.OpenRouterEnterprise == nil {
@@ -260,10 +188,12 @@ const (
 	advancedCustomConverterOpenAIResponsesToGemini     = "openai_responses_to_gemini_generate_content"
 	advancedCustomConverterGeminiContentToOpenAIChat   = "gemini_generate_content_to_openai_chat_completions"
 	advancedCustomConverterOpenAIChatToGeminiContent   = "openai_chat_completions_to_gemini_generate_content"
-	// Same values as relayconvert.ConverterClaudeMessagesToOpenAIResponses and
-	// relayconvert.ConverterGeminiContentToOpenAIResponses.
+	// Same values as relayconvert.ConverterClaudeMessagesToOpenAIResponses,
+	// relayconvert.ConverterGeminiContentToOpenAIResponses and
+	// relayconvert.ConverterOpenAIResponsesToClaudeMessages.
 	advancedCustomConverterClaudeMessagesToOpenAIResponses = "claude_messages_to_openai_responses"
 	advancedCustomConverterGeminiContentToOpenAIResponses  = "gemini_generate_content_to_openai_responses"
+	advancedCustomConverterOpenAIResponsesToClaudeMessages = "openai_responses_to_claude_messages"
 )
 
 const (
@@ -325,6 +255,12 @@ const (
 	// AdvancedCustomBalancePath identifies the optional balance lookup route used by channel management.
 	AdvancedCustomBalancePath = "/v1/dashboard/billing/credit_grants"
 )
+
+// AcceptsModel reports whether the route's Models list admits model, as
+// MatchPathForModel matches it; an empty list admits every model.
+func (r AdvancedCustomRoute) AcceptsModel(model string) bool {
+	return matchAdvancedCustomRouteModel(r.Models, strings.TrimSpace(model))
+}
 
 // IsNative reports whether the route forwards requests without protocol
 // conversion. Validate normalizes an empty converter to none, but callers may
@@ -546,6 +482,7 @@ func IsAdvancedCustomConverterAllowed(converter string) bool {
 		advancedCustomConverterOpenAIChatToOpenAIResponses,
 		advancedCustomConverterOpenAIResponsesToOpenAIChat,
 		advancedCustomConverterOpenAIResponsesToGemini,
+		advancedCustomConverterOpenAIResponsesToClaudeMessages,
 		advancedCustomConverterGeminiContentToOpenAIChat,
 		advancedCustomConverterOpenAIChatToGeminiContent,
 		advancedCustomConverterClaudeMessagesToOpenAIResponses,
@@ -755,11 +692,9 @@ func validateAdvancedCustomConverterPath(index int, incomingPath string, convert
 		if incomingPath == "/v1/chat/completions" {
 			return nil
 		}
-	case advancedCustomConverterOpenAIResponsesToOpenAIChat:
-		if incomingPath == "/v1/responses" {
-			return nil
-		}
-	case advancedCustomConverterOpenAIResponsesToGemini:
+	case advancedCustomConverterOpenAIResponsesToOpenAIChat,
+		advancedCustomConverterOpenAIResponsesToGemini,
+		advancedCustomConverterOpenAIResponsesToClaudeMessages:
 		if incomingPath == "/v1/responses" {
 			return nil
 		}

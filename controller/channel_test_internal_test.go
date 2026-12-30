@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -476,27 +475,6 @@ func TestRunChannelTestWorkersStopsAfterCancellation(t *testing.T) {
 	assert.Equal(t, channelTestSummary{Tested: 2, Succeeded: 2}, summary)
 	assert.Equal(t, []int{0}, progress)
 }
-
-// ===== CUSTOM START: 临时自动禁用未到期时跳过 =====
-func TestSelectChannelsForAutomaticTestSkipsUnexpiredTemporaryDisable(t *testing.T) {
-	channels := []*model.Channel{
-		{
-			Id:     1,
-			Status: common.ChannelStatusAutoDisabled,
-			ChannelInfo: model.ChannelInfo{
-				AutoDisabledUntil: time.Now().Add(time.Hour).Unix(),
-			},
-		},
-		{Id: 2, Status: common.ChannelStatusAutoDisabled},
-	}
-
-	selected := selectChannelsForAutomaticTest(channels, operation_setting.ChannelTestModePassiveRecovery)
-
-	require.Len(t, selected, 1)
-	require.Equal(t, 2, selected[0].Id)
-}
-
-// ===== CUSTOM END =====
 
 func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	db := setupModelListControllerTestDB(t)

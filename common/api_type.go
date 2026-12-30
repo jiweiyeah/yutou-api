@@ -81,14 +81,11 @@ func ChannelType2APIType(channelType int) (int, bool) {
 		apiType = constant.APITypeSub2API
 	case constant.ChannelTypeNewAPI:
 		apiType = constant.APITypeNewAPI
-	// ===== CUSTOM START: kitedelayed 自建渠道映射到自建 API type =====
-	case constant.ChannelTypeKiteDelayed:
-		apiType = constant.APITypeKiteDelayed
-		// ===== CUSTOM END =====
 	}
 	if apiType == -1 {
 		// Task plugin channels are served by the task relay and must never
-		// fall back to the OpenAI adaptor.
+		// fall back to the OpenAI adaptor. A plugin with relay routes gets
+		// APITypeProviderPlugin from the selected channel's context instead.
 		if channelType == constant.ChannelTypeTaskPlugin {
 			return -1, false
 		}
@@ -102,6 +99,7 @@ func SupportsResponsesCompact(channelType, apiType int) bool {
 	case constant.APITypeOpenAI,
 		constant.APITypeCodex,
 		constant.APITypeAdvancedCustom,
+		constant.APITypeProviderPlugin,
 		constant.APITypeSub2API,
 		constant.APITypeNewAPI:
 		return true

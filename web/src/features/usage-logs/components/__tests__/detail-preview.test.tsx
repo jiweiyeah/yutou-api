@@ -17,11 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import {
-  flexRender,
-  getCoreRowModel,
-  useReactTable,
-} from '@tanstack/react-table'
+import { flexRender } from '@tanstack/react-table'
 import {
   act,
   cleanup,
@@ -34,6 +30,7 @@ import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import { afterAll, afterEach, beforeEach, expect, test, vi } from 'vitest'
 
+import { useDataTable } from '@/components/data-table'
 import en from '@/i18n/locales/en.json'
 import zh from '@/i18n/locales/zh.json'
 // ===== CUSTOM START: 渠道列/详情列按真实角色判断，测试需给出管理员登录态 =====
@@ -90,10 +87,9 @@ function DetailPreview(props: {
   isAdmin: boolean
   type?: number
 }) {
-  const table = useReactTable({
+  const { table } = useDataTable({
     data: [makeLog(props.other, props.type)],
     columns: useCommonLogsColumns(props.isAdmin, false),
-    getCoreRowModel: getCoreRowModel(),
   })
   const cell = table
     .getRowModel()
@@ -121,7 +117,9 @@ beforeEach(async () => {
     .getState()
     .setConfig({ currency: { ...DEFAULT_CURRENCY_CONFIG } })
   // 渠道列/详情列按真实角色门控，测试断言的是列内容，需给出管理员身份。
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'tester', role: ROLE.ADMIN })
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'tester', role: ROLE.ADMIN })
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   client.setQueryData(['status'], {}, { updatedAt: Date.now() + 60_000 })
   client.setQueryData(

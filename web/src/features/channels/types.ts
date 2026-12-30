@@ -34,6 +34,35 @@ export const channelInfoSchema = z.object({
 
 export type ChannelInfo = z.infer<typeof channelInfoSchema>
 
+/** One limit of a balance, such as a usage window that resets. */
+const channelBalanceWindowSchema = z.object({
+  name: z.union([z.string(), z.record(z.string(), z.string())]),
+  used: z.number(),
+  limit: z.number(),
+  unit: z.string().nullish(),
+  /** Unix seconds. */
+  resetAt: z.number().nullish(),
+})
+
+const channelBalanceResultSchema = z.object({
+  /** In `currency`; null when the upstream reports only windows. */
+  amount: z.number().nullish(),
+  currency: z.string().nullish(),
+  unlimited: z.boolean().nullish(),
+  windows: z.array(channelBalanceWindowSchema).nullish(),
+  /** The last failed query, kept beside the last good result. */
+  error: z.string().nullish(),
+})
+
+export const channelBalanceDetailSchema = channelBalanceResultSchema.extend({
+  /** The balance of each key of a multi-key channel, by key index. */
+  keys: z.record(z.string(), channelBalanceResultSchema).nullish(),
+})
+
+export type ChannelBalanceWindow = z.infer<typeof channelBalanceWindowSchema>
+export type ChannelBalanceResult = z.infer<typeof channelBalanceResultSchema>
+export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
+
 export const channelSchema = z.object({
   id: z.number(),
   type: z.number(),
@@ -50,6 +79,7 @@ export const channelSchema = z.object({
   other: z.string().default(''),
   balance: z.number().default(0), // in USD
   balance_updated_time: z.number(),
+  balance_detail: channelBalanceDetailSchema.nullish(),
   models: z.string().default(''),
   group: z.string().default('default'),
   used_quota: z.number().default(0),
@@ -80,11 +110,10 @@ export type Channel = z.infer<typeof channelSchema>
 // ============================================================================
 
 export interface ChannelSettings {
-  // ===== CUSTOM START: response_model_name 开关 =====
-  response_model_name?: boolean
-  // ===== CUSTOM END =====
   task_plugin_key?: string
   task_extend_plugin_keys?: string[]
+  /** Request processing instance ids, in the order they run. */
+  request_plugins?: string[]
   force_format?: boolean
   thinking_to_content?: boolean
   proxy?: string
@@ -95,6 +124,7 @@ export interface ChannelSettings {
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
+  no_charge_empty_failure?: boolean
 }
 
 export interface ChannelOtherSettings {
@@ -120,34 +150,9 @@ export interface ChannelOtherSettings {
   upstream_model_update_last_check_time?: number
   upstream_model_update_last_detected_models?: string[]
   advanced_custom?: AdvancedCustomConfig
-  // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-  error_rewrite?: ChannelErrorRewriteRule[]
-  // ===== CUSTOM END =====
+  /** The values of the bound plugin's channel settings (type 61). */
+  plugin_config?: Record<string, unknown>
 }
-
-// ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-/**
- * Rewrites an upstream error before it reaches the client.
- *
- * Some upstreams report a well-understood condition with a misleading status
- * code and message. atria-asi, for example, answers an oversized request body
- * with `404 Atria-Dawn-Preview is not supported by TokenPlan`, which reads like
- * a model-availability problem. Rules are matched in order against the upstream
- * message; the first match wins.
- */
-export interface ChannelErrorRewriteRule {
-  /** Case-insensitive substring of the upstream error message. Required. */
-  match?: string
-  /** Replacement HTTP status code; 0 or unset keeps the upstream status. */
-  status_code?: number
-  /** Replacement client-facing message; supports {body_bytes}, {body_kb}, {model}, {upstream_message}. */
-  message?: string
-  /** Replacement error.code; unset keeps the upstream code. */
-  code?: string
-  /** Stop retrying this error on other keys/channels. */
-  skip_retry?: boolean
-}
-// ===== CUSTOM END =====
 
 export interface AdvancedCustomConfig {
   advanced_routes?: AdvancedCustomRoute[]
@@ -175,6 +180,7 @@ export type AdvancedCustomConverter =
   | 'openai_chat_completions_to_openai_responses'
   | 'openai_responses_to_openai_chat_completions'
   | 'openai_responses_to_gemini_generate_content'
+  | 'openai_responses_to_claude_messages'
   | 'gemini_generate_content_to_openai_chat_completions'
   | 'openai_chat_completions_to_gemini_generate_content'
   | 'claude_messages_to_openai_responses'
@@ -241,6 +247,7 @@ export interface ChannelBalanceResponse {
   success: boolean
   message?: string
   balance?: number
+  balance_detail?: ChannelBalanceDetail | null
   currency?: string
   raw_response?: string
 }
@@ -361,9 +368,6 @@ export interface MultiKeyManageParams {
   channel_id: number
   action:
     | 'get_key_status'
-    // ===== CUSTOM START: 多密钥单 key 查询 =====
-    | 'get_key'
-    // ===== CUSTOM END =====
     | 'disable_key'
     | 'enable_key'
     | 'enable_all_keys'

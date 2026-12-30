@@ -24,15 +24,18 @@ var channelsIDM map[int]*Channel                     // all channels include dis
 var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
 var channelSyncLock sync.RWMutex
 
+// channelCacheReloadLock runs one channel cache reload at a time, so a reload
+// that read the database earlier never publishes over a later one.
+var channelCacheReloadLock sync.Mutex
+
 func InitChannelCache() {
+	channelCacheReloadLock.Lock()
+	defer channelCacheReloadLock.Unlock()
 	if !common.MemoryCacheEnabled {
 		InvalidatePricingCache()
 		rebuildTaskAliasView()
 		return
 	}
-	// ===== CUSTOM START: 性能监控 =====
-	startTime := time.Now()
-	// ===== CUSTOM END =====
 	newChannelId2channel := make(map[int]*Channel)
 	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
 	var channels []*Channel
@@ -106,11 +109,7 @@ func InitChannelCache() {
 	// invalidating the pricing cache, otherwise the reversed order deadlocks.
 	InvalidatePricingCache()
 	rebuildTaskAliasView()
-	// ===== CUSTOM START: 性能监控 =====
-	durationMs := time.Since(startTime).Milliseconds()
-	RecordCacheSync(durationMs, int64(len(newChannelId2channel)))
-	common.SysLog(fmt.Sprintf("channels synced from database (took %dms, %d channels)", durationMs, len(newChannelId2channel)))
-	// ===== CUSTOM END =====
+	common.SysLog(common.LogText("channels synced from database"))
 }
 
 func SyncChannelCache(frequency int) {
@@ -127,31 +126,11 @@ func GetRandomSatisfiedChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
-	// ===== CUSTOM START: 性能监控 =====
-	startTime := time.Now()
-	var resultChannel *Channel
-	var resultError error
-	defer func() {
-		durationUs := time.Since(startTime).Microseconds()
-		isSlow := durationUs > 10000 // >10ms
-		isError := resultError != nil
-		RecordChannelSelection(durationUs, isError, isSlow)
-
-		if isSlow {
-			logger.LogWarn(nil, fmt.Sprintf("slow channel selection: group=%s, model=%s, retry=%d, took=%dus",
-				group, model, retry, durationUs))
-		}
-	}()
-	// ===== CUSTOM END =====
-
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
 		return GetChannel(group, model, retry, filters)
 	}
 
-	// ===== CUSTOM START: 锁竞争监控 =====
-	RecordLockWait()
-	// ===== CUSTOM END =====
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
@@ -165,14 +144,12 @@ func GetRandomSatisfiedChannel(
 	}
 
 	if len(channels) == 0 {
-		resultChannel, resultError = nil, nil
-		return resultChannel, resultError
+		return nil, nil
 	}
 
 	if len(channels) == 1 {
 		if channel, ok := channelsIDM[channels[0]]; ok {
-			resultChannel, resultError = channel, nil
-			return resultChannel, resultError
+			return channel, nil
 		}
 		return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
 	}
@@ -197,12 +174,10 @@ func GetRandomSatisfiedChannel(
 	targetPriority := int64(sortedUniquePriorities[retry])
 
 	// get the priority for the given retry number
-	var sumWeight = 0
 	var targetChannels []*Channel
 	for _, channelId := range channels {
 		if channel, ok := channelsIDM[channelId]; ok {
 			if channel.GetPriority() == targetPriority {
-				sumWeight += channel.GetWeight()
 				targetChannels = append(targetChannels, channel)
 			}
 		} else {
@@ -211,10 +186,22 @@ func GetRandomSatisfiedChannel(
 	}
 
 	if len(targetChannels) == 0 {
-		resultError = errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
-		return nil, resultError
+		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
 	}
 
+	return PickWeightedChannel(targetChannels)
+}
+
+// PickWeightedChannel selects among channels at the same priority. A set
+// with only zero weights is distributed uniformly.
+func PickWeightedChannel(targetChannels []*Channel) (*Channel, error) {
+	if len(targetChannels) == 0 {
+		return nil, errors.New("no channel found")
+	}
+	sumWeight := 0
+	for _, channel := range targetChannels {
+		sumWeight += channel.GetWeight()
+	}
 	// smoothing factor and adjustment
 	smoothingFactor := 1
 	smoothingAdjustment := 0
@@ -239,13 +226,11 @@ func GetRandomSatisfiedChannel(
 	for _, channel := range targetChannels {
 		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
 		if randomWeight < 0 {
-			resultChannel, resultError = channel, nil
-			return resultChannel, resultError
+			return channel, nil
 		}
 	}
 	// return null if no channel is not found
-	resultError = errors.New("channel not found")
-	return nil, resultError
+	return nil, errors.New("channel not found")
 }
 
 func CacheGetChannel(id int) (*Channel, error) {

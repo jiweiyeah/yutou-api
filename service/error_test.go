@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,9 +10,6 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
-	// ===== CUSTOM START: 自动禁用关键词/上游 body 相关测试依赖 =====
-	"github.com/QuantumNous/new-api/setting/operation_setting"
-	// ===== CUSTOM END =====
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -125,25 +121,6 @@ func TestRelayErrorHandlerKeepsOpenAIErrorMessage(t *testing.T) {
 	require.Equal(t, message, newAPIError.Error())
 }
 
-// ===== CUSTOM START: 顶层 message/type/code 形态的上游错误识别测试 =====
-// 有些上游不把错误嵌在 "error" 对象里，而是把 message/type/code 平铺在顶层。
-// 这里锁定该形态仍能被解析成 OpenAI 形状的错误，并保留上游的 error code。
-func TestRelayErrorHandlerKeepsTopLevelOpenAIErrorCode(t *testing.T) {
-	body := `{"message":"upstream rejected the request","type":"invalid_request_error","code":"invalid_request_error"}`
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Body:       io.NopCloser(strings.NewReader(body)),
-	}
-
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
-
-	require.NotNil(t, newAPIError)
-	require.Equal(t, types.ErrorCode("invalid_request_error"), newAPIError.GetErrorCode())
-	require.Equal(t, "upstream rejected the request", newAPIError.Error())
-}
-
-// ===== CUSTOM END =====
-
 func TestRelayErrorHandlerKeepsInvalidJSONBodyInDebugLog(t *testing.T) {
 	withDebugEnabled(t, true)
 
@@ -181,67 +158,3 @@ func withDebugEnabled(t *testing.T, enabled bool) {
 		common.DebugEnabled = oldDebug
 	})
 }
-
-// ===== CUSTOM START: 上游 body 保留与自动禁用关键词匹配测试 =====
-func TestRelayErrorHandlerRetainsUpstreamBodyForNonJSON(t *testing.T) {
-	body := "Braintrust gateway error: Braintrust model 'glm-5.3-flash' unauthorized, insufficient credit balance"
-	resp := &http.Response{
-		StatusCode: http.StatusForbidden,
-		Body:       io.NopCloser(strings.NewReader(body)),
-	}
-
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
-
-	require.NotNil(t, newAPIError)
-	// The client facing message stays generic and must not leak the upstream body.
-	require.Equal(t, "bad response status code 403", newAPIError.Error())
-	// The body is still retained so auto-disable keyword matching can read it.
-	require.Equal(t, body, newAPIError.UpstreamBody())
-}
-
-func TestRelayErrorHandlerTruncatesLongUpstreamBody(t *testing.T) {
-	resp := &http.Response{
-		StatusCode: http.StatusForbidden,
-		Body:       io.NopCloser(strings.NewReader(strings.Repeat("a", upstreamBodyKeywordLimit+100))),
-	}
-
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
-
-	require.Len(t, newAPIError.UpstreamBody(), upstreamBodyKeywordLimit)
-}
-
-func TestShouldDisableChannelMatchesKeywordsInUpstreamBody(t *testing.T) {
-	oldKeywords := operation_setting.AutomaticDisableKeywords
-	oldEnabled := common.AutomaticDisableChannelEnabled
-	t.Cleanup(func() {
-		operation_setting.AutomaticDisableKeywords = oldKeywords
-		common.AutomaticDisableChannelEnabled = oldEnabled
-	})
-	common.AutomaticDisableChannelEnabled = true
-	operation_setting.AutomaticDisableKeywords = []string{"INSUFFICIENT"}
-
-	t.Run("plain text body still disables channel", func(t *testing.T) {
-		apiErr := types.NewError(errors.New("bad response status code 403"),
-			types.ErrorCodeBadResponseStatusCode,
-			types.ErrOptionWithStatusCode(http.StatusForbidden),
-			types.ErrOptionWithUpstreamBody("unauthorized, insufficient credit balance"))
-		require.True(t, ShouldDisableChannel(apiErr))
-	})
-
-	t.Run("generic message alone keeps channel enabled", func(t *testing.T) {
-		apiErr := types.NewError(errors.New("bad response status code 403"),
-			types.ErrorCodeBadResponseStatusCode,
-			types.ErrOptionWithStatusCode(http.StatusForbidden))
-		require.False(t, ShouldDisableChannel(apiErr))
-	})
-
-	t.Run("body without keyword keeps channel enabled", func(t *testing.T) {
-		apiErr := types.NewError(errors.New("bad response status code 403"),
-			types.ErrorCodeBadResponseStatusCode,
-			types.ErrOptionWithStatusCode(http.StatusForbidden),
-			types.ErrOptionWithUpstreamBody("temporarily unavailable"))
-		require.False(t, ShouldDisableChannel(apiErr))
-	})
-}
-
-// ===== CUSTOM END =====

@@ -1161,6 +1161,69 @@ func TestSecurityEnrollmentPasskeyProofProtectsChannelKeyRead(t *testing.T) {
 	assert.ErrorIs(t, err, model.ErrPasskeyNotFound)
 }
 
+func TestSecurityEnrollmentIndexedChannelKeyRequiresFreshProof(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	channel := &model.Channel{
+		Id: 123, Name: "indexed keys", Key: "first-key-fixture\nsecond-key-fixture",
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2},
+	}
+	require.NoError(t, model.DB.Create(channel).Error)
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "indexed-key-test")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(bundle.AccessToken)
+	require.NoError(t, err)
+	operation := service.VerificationOperation{Scope: service.VerificationScopeChannelKeyRead, Context: []byte(`{"channel_id":123}`)}
+	validProof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodTwoFA)
+	wrongChannel := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: operation.Scope, Context: []byte(`{"channel_id":456}`)}, service.VerificationMethodTwoFA)
+	expiredProof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodTwoFA)
+	var lastProof model.AuthFlow
+	require.NoError(t, model.DB.Where("purpose = ?", model.AuthFlowPurposeSecurityProof).Last(&lastProof).Error)
+	require.NoError(t, model.DB.Model(&lastProof).Update("expires_at", time.Now().Add(-time.Minute)).Error)
+
+	const path = "/api/channel/multi_key/manage"
+	router := gin.New()
+	router.POST(path, middleware.AdminAuth(), ManageMultiKeys)
+	for _, test := range []struct{ name, proof, code string }{
+		{"missing", "", "SECURITY_PROOF_REQUIRED"},
+		{"different channel", wrongChannel, "SECURITY_PROOF_CONTEXT_MISMATCH"},
+		{"expired", expiredProof, "SECURITY_PROOF_EXPIRED"},
+		{"valid", validProof, ""},
+		{"replayed", validProof, "SECURITY_PROOF_CONSUMED"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"channel_id":123,"action":"get_key","key_index":1}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+			req.Header.Set("X-Security-Proof", test.proof)
+			result := httptest.NewRecorder()
+			router.ServeHTTP(result, req)
+			var response securityEnrollmentResponse
+			require.NoError(t, common.Unmarshal(result.Body.Bytes(), &response))
+			assert.Equal(t, test.code, response.Code)
+			assert.NotContains(t, result.Body.String(), "first-key-fixture")
+			if test.code == "" {
+				assert.Equal(t, http.StatusOK, result.Code)
+				assert.Equal(t, "no-store", result.Header().Get("Cache-Control"))
+				assert.JSONEq(t, `{"index":1,"key":"second-key-fixture"}`, string(response.Data))
+				return
+			}
+			assert.Equal(t, http.StatusForbidden, result.Code)
+			assert.NotContains(t, result.Body.String(), "second-key-fixture")
+		})
+	}
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "channel.multi_key_view").Find(&audits).Error)
+	require.Len(t, audits, 1)
+	encoded, err := common.Marshal(audits)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), "second-key-fixture")
+	assert.NotContains(t, string(encoded), validProof)
+}
+
 func TestSecurityEnrollmentVerifyRequiresDedicatedFlowForInteractiveMethods(t *testing.T) {
 	for _, method := range []string{service.VerificationMethodPasskey, service.VerificationMethodOAuth} {
 		t.Run(method, func(t *testing.T) {

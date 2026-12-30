@@ -35,9 +35,6 @@ const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'header_override',
   'status_code_mapping',
   'advanced_custom',
-  // ===== CUSTOM START: 响应模型名开关属于高级设置 =====
-  'response_model_name',
-  // ===== CUSTOM END =====
   'force_format',
   'thinking_to_content',
   'pass_through_body_enabled',

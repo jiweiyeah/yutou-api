@@ -167,7 +167,7 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			channelType: constant.ChannelTypeAdvancedCustom,
 			origin:      "https://route.private.example",
 			message:     "dial tcp: lookup route.private.example: no such host",
-			want:        "dial tcp: lookup ***.***.example: no such host",
+			want:        "Network connection failed or server not responding",
 		},
 		{
 			name:        "environment proxy is masked on a preset channel",
@@ -175,7 +175,7 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			baseURL:     "https://api.anthropic.com",
 			proxyEnv:    "http://egress.private.invalid:8080",
 			message:     "proxyconnect tcp: dial tcp: lookup egress.private.invalid: no such host",
-			want:        "proxyconnect tcp: dial tcp: lookup ***.***.invalid: no such host",
+			want:        "Network connection failed or server not responding",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -217,19 +217,6 @@ func TestDecideRelayRetryReasons(t *testing.T) {
 			c.Set(ginKeyChannelAffinitySkipRetry, true)
 			RequestPolicy(c).SessionModeSource = "global"
 		}, want: PolicyDecision{Action: "stop", Reason: "strict_session", Source: "global"}},
-		// ===== CUSTOM START: kitedelayed 的 forceRetry 语义 =====
-		// Router 线的 5xx 在产出任何内容前放弃，换渠道重答安全；它同时带 skipRetry
-		// （别禁用本渠道的信号），所以必须能穿过 always-skip 状态码表。
-		{name: "forced retry survives the always-skip status table", err: types.NewErrorWithStatusCode(errors.New("router failed"), types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry(), types.ErrOptionWithForceRetry()), retries: 5, want: PolicyDecision{Action: "retry", Reason: "forced_retry", Source: "adaptor"}},
-		{name: "forced retry still needs a retry budget", err: types.NewErrorWithStatusCode(errors.New("router failed"), types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry(), types.ErrOptionWithForceRetry()), retries: 0, want: PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}},
-		{name: "skip retry without force still blocks the always-skip status", err: types.NewErrorWithStatusCode(errors.New("poll failed"), types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry()), retries: 5, want: PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}},
-		{name: "forced retry never moves a pinned channel", err: types.NewErrorWithStatusCode(errors.New("router failed"), types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry(), types.ErrOptionWithForceRetry()), retries: 5, setup: func(c *gin.Context) {
-			GetChannelConstraints(c).AddPin(dto.ChannelPin{ChannelId: 1, Source: dto.PinSourceToken, Rank: dto.PinRankToken, RetryMode: dto.PinRetrySingleAttempt})
-		}, want: PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}},
-		{name: "forced retry never overrides channel affinity", err: types.NewErrorWithStatusCode(errors.New("router failed"), types.ErrorCodeDoRequestFailed, http.StatusGatewayTimeout, types.ErrOptionWithSkipRetry(), types.ErrOptionWithForceRetry()), retries: 5, setup: func(c *gin.Context) {
-			c.Set(ginKeyChannelAffinitySkipRetry, true)
-		}, want: PolicyDecision{Action: "stop", Reason: "strict_session", Source: "session_rule"}},
-		// ===== CUSTOM END =====
 		{name: "nil error", retries: 1, want: PolicyDecision{Action: "stop", Reason: "request_completed", Source: "system"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -290,4 +277,50 @@ func TestRequestPolicyEventsReachLogAdminInfo(t *testing.T) {
 	other := model.NewLogOther()
 	AppendRelayLogAdminInfo(untouched, nil, other)
 	assert.NotContains(t, other.Snapshot()["admin_info"], "request_policy", "requests without decisions do not carry an empty record")
+}
+
+// Automatic disabling only reacts to failures that say something about the
+// channel. Errors new-api raised itself before or without an upstream answer
+// never disable it, even when their text matches a disable keyword, while
+// upstream credential failures and channel errors still do.
+func TestShouldDisableChannelIgnoresLocalErrors(t *testing.T) {
+	previousAutoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = previousAutoDisable })
+	upstreamKeyErr := types.WithOpenAIError(types.OpenAIError{Message: "Incorrect API key provided", Type: "invalid_request_error", Code: "invalid_api_key"}, http.StatusUnauthorized)
+	for _, tc := range []struct {
+		name        string
+		err         *types.NewAPIError
+		source      string
+		wantDisable bool
+		wantRetry   bool
+	}{
+		{name: "upstream invalid key", err: upstreamKeyErr, source: "upstream", wantDisable: true, wantRetry: true},
+		{name: "upstream keyword in a 403 response", err: types.NewOpenAIError(errors.New("Permission denied"), types.ErrorCodeBadResponseStatusCode, http.StatusForbidden), source: "upstream", wantDisable: true, wantRetry: true},
+		{name: "upstream keyword in an adaptor-parsed body", err: types.NewError(errors.New("Your credit balance is too low"), types.ErrorCodeBadResponseBody), source: "upstream", wantDisable: true, wantRetry: false},
+		{name: "channel key error", err: types.NewError(errors.New("invalid auth"), types.ErrorCodeChannelInvalidKey), source: "channel", wantDisable: true, wantRetry: true},
+		{name: "channel model mapping error", err: types.NewError(errors.New("bad mapping"), types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry()), source: "channel", wantDisable: true, wantRetry: true},
+		{name: "local 401 from request conversion", err: types.NewErrorWithStatusCode(errors.New("bad image"), types.ErrorCodeConvertRequestFailed, http.StatusUnauthorized), source: "local", wantDisable: false, wantRetry: true},
+		{name: "local error carrying a disable keyword from client input", err: types.NewError(errors.New("fetch https://x.invalid/Permission denied failed"), types.ErrorCodeConvertRequestFailed), source: "local", wantDisable: false, wantRetry: true},
+		{name: "override condition type mismatch", err: types.NewErrorWithStatusCode(errors.New("comparison failed for path temperature"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry()), source: "local", wantDisable: false, wantRetry: false},
+		{name: "local wrapper around an upstream key error", err: types.NewErrorWithStatusCode(upstreamKeyErr, types.ErrorCodeInvalidRequest, http.StatusUnauthorized), source: "upstream", wantDisable: true, wantRetry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			assert.Equal(t, tc.source, RelayErrorSource(tc.err))
+			assert.Equal(t, tc.wantDisable, ShouldDisableChannel(tc.err))
+			assert.Equal(t, tc.wantRetry, DecideRelayRetry(c, tc.err, 1).Action == "retry")
+
+			c.Set("auto_ban", true)
+			RecordPolicyFailure(c, 7, tc.err, DecideRelayRetry(c, tc.err, 1))
+			events := RequestPolicy(c).Events()
+			require.Len(t, events, 2)
+			assert.Equal(t, tc.source, events[0].ErrorSource)
+			wantHealth := "unchanged"
+			if tc.wantDisable {
+				wantHealth = "channel_disable_requested"
+			}
+			assert.Equal(t, wantHealth, events[1].Health, "the logged health matches the disable decision")
+		})
+	}
 }

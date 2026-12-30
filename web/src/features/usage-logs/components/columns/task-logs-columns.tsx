@@ -23,12 +23,11 @@ import type { ColumnDef } from '@tanstack/react-table'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { StatusBadge } from '@/components/status-badge'
+// ===== CUSTOM END =====
+import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 // ===== CUSTOM START: 详情列与渠道列仅对 root/管理员展示 =====
 import { useIsAdmin } from '@/hooks/use-admin'
-// ===== CUSTOM END =====
-
-import { StatusBadge } from '@/components/status-badge'
-import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatTimestampToDate } from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'

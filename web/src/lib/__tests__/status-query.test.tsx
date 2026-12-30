@@ -89,6 +89,21 @@ afterEach(() => {
   useSystemConfigStore.setState(useSystemConfigStore.getInitialState(), true)
 })
 
+test('syncs the subscription balance payment setting from the status response', async () => {
+  apiClient.get = async () => ({
+    data: {
+      success: true,
+      data: { disable_subscription_balance_payment: true },
+    },
+  })
+
+  await ensureStatus(createQueryClient())
+
+  expect(
+    useSystemConfigStore.getState().config.disableSubscriptionBalancePayment
+  ).toBe(true)
+})
+
 describe('shared status query deduplication', () => {
   test.each(['cold', 'stale'] as const)(
     'deduplicates %s cache requests across guards and hook consumers',

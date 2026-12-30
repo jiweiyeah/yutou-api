@@ -287,24 +287,26 @@ it('refreshes history when the last running task finishes', async () => {
 // 表格只展示 error，成功的任务详情列永远是空的；弹框按需展开
 // result / state / payload，这里锁住这个契约。
 it('opens a detail dialog with the recorded run result, progress and payload', async () => {
-  vi.spyOn(api, 'get').mockImplementation(async (_url, config?: ApiRequestConfig) => {
-    const data = [
-      {
-        ...task,
-        status: 'succeeded',
-        result: { added: 3, removed: 1 },
-        state: { progress: 100 },
-        payload: { source: 'manual' },
-      },
-    ]
-    return {
-      data: {
-        success: true,
-        data: config?.params?.scope === 'active' ? [] : data,
-        total: data.length,
-      },
+  vi.spyOn(api, 'get').mockImplementation(
+    async (_url, config?: ApiRequestConfig) => {
+      const data = [
+        {
+          ...task,
+          status: 'succeeded',
+          result: { added: 3, removed: 1 },
+          state: { progress: 100 },
+          payload: { source: 'manual' },
+        },
+      ]
+      return {
+        data: {
+          success: true,
+          data: config?.params?.scope === 'active' ? [] : data,
+          total: data.length,
+        },
+      }
     }
-  })
+  )
   const client = renderPanel()
 
   await userEvent.click(await screen.findByRole('button', { name: 'View' }))
@@ -321,16 +323,18 @@ it('opens a detail dialog with the recorded run result, progress and payload', a
 })
 
 it('states plainly when a task recorded no detail at all', async () => {
-  vi.spyOn(api, 'get').mockImplementation(async (_url, config?: ApiRequestConfig) => {
-    const data = [{ ...task, status: 'succeeded' }]
-    return {
-      data: {
-        success: true,
-        data: config?.params?.scope === 'active' ? [] : data,
-        total: data.length,
-      },
+  vi.spyOn(api, 'get').mockImplementation(
+    async (_url, config?: ApiRequestConfig) => {
+      const data = [{ ...task, status: 'succeeded' }]
+      return {
+        data: {
+          success: true,
+          data: config?.params?.scope === 'active' ? [] : data,
+          total: data.length,
+        },
+      }
     }
-  })
+  )
   const client = renderPanel()
 
   await userEvent.click(await screen.findByRole('button', { name: 'View' }))

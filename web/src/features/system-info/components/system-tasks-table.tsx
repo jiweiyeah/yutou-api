@@ -21,8 +21,8 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StaticDataTable } from '@/components/data-table'
-import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import {
   TableBody,
@@ -93,113 +93,118 @@ export function SystemTasksTable(props: SystemTasksTableProps) {
 
   return (
     <>
-    <StaticDataTable tableClassName='min-w-[900px]'>
-      <TableHeader>
-        <TableRow className='bg-muted/40 hover:bg-muted/40'>
-          <TableHead className='h-9 w-[260px] px-4 text-xs'>
-            {t('Type')}
-          </TableHead>
-          <TableHead className='h-9 w-[130px] text-xs'>{t('Status')}</TableHead>
-          <TableHead className='h-9 w-[180px] text-xs'>
-            {t('Progress')}
-          </TableHead>
-          <TableHead className='h-9 min-w-[260px] text-xs'>
-            {t('Executor')}
-          </TableHead>
-          <TableHead className='h-9 w-[190px] text-xs'>
-            {t('Updated')}
-          </TableHead>
-          <TableHead className='h-9 w-[220px] pr-4 text-xs'>
-            {t('Detail')}
-          </TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {props.tasks.map((task) => {
-          const progress = getProgress(task)
-          return (
-            <TableRow key={task.task_id} className='hover:bg-muted/30'>
-              <TableCell className='px-4 py-3 align-middle'>
-                <div className='space-y-0.5'>
-                  <div className='font-medium'>
-                    {t(SYSTEM_TASK_TYPE_LABEL[task.type] ?? task.type)}
+      <StaticDataTable tableClassName='min-w-[900px]'>
+        <TableHeader>
+          <TableRow className='bg-muted/40 hover:bg-muted/40'>
+            <TableHead className='h-9 w-[260px] px-4 text-xs'>
+              {t('Type')}
+            </TableHead>
+            <TableHead className='h-9 w-[130px] text-xs'>
+              {t('Status')}
+            </TableHead>
+            <TableHead className='h-9 w-[180px] text-xs'>
+              {t('Progress')}
+            </TableHead>
+            <TableHead className='h-9 min-w-[260px] text-xs'>
+              {t('Executor')}
+            </TableHead>
+            <TableHead className='h-9 w-[190px] text-xs'>
+              {t('Updated')}
+            </TableHead>
+            <TableHead className='h-9 w-[220px] pr-4 text-xs'>
+              {t('Detail')}
+            </TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {props.tasks.map((task) => {
+            const progress = getProgress(task)
+            return (
+              <TableRow key={task.task_id} className='hover:bg-muted/30'>
+                <TableCell className='px-4 py-3 align-middle'>
+                  <div className='space-y-0.5'>
+                    <div className='font-medium'>
+                      {t(SYSTEM_TASK_TYPE_LABEL[task.type] ?? task.type)}
+                    </div>
+                    <div className='text-muted-foreground font-mono text-[11px]'>
+                      {TYPE_DISPLAY_ID[task.type] ?? task.type}
+                    </div>
                   </div>
-                  <div className='text-muted-foreground font-mono text-[11px]'>
-                    {TYPE_DISPLAY_ID[task.type] ?? task.type}
-                  </div>
-                </div>
-              </TableCell>
-              <TableCell className='py-3 align-middle'>
-                <Badge
-                  variant={STATUS_VARIANT[task.status]}
-                  className={cn('gap-1.5', STATUS_CLASS_NAME[task.status])}
-                >
-                  <span
-                    className={cn(
-                      'size-1.5 rounded-full',
-                      STATUS_DOT_CLASS_NAME[task.status]
-                    )}
-                    aria-hidden='true'
-                  />
-                  {t(task.status)}
-                </Badge>
-              </TableCell>
-              <TableCell className='py-3 align-middle'>
-                <div className='flex items-center gap-2'>
-                  <Progress
-                    value={progress ?? 0}
-                    className={cn('w-24', PROGRESS_BAR_CLASS_NAME[task.status])}
-                  />
-                  <span className='text-muted-foreground w-10 text-right text-xs tabular-nums'>
-                    {progress === null ? '-' : `${progress}%`}
-                  </span>
-                </div>
-              </TableCell>
-              <TableCell className='text-muted-foreground max-w-[280px] truncate py-3 align-middle font-mono text-xs'>
-                {task.locked_by || '-'}
-              </TableCell>
-              <TableCell
-                className='text-muted-foreground py-3 align-middle text-xs whitespace-nowrap'
-                title={formatTimestampToDate(task.updated_at)}
-              >
-                {formatTimestampRelative(
-                  task.updated_at,
-                  'seconds',
-                  toIntlLocale(i18n.language)
-                )}
-              </TableCell>
-              {/* CUSTOM START: 详情列改为「查看」按钮 + 弹框 */}
-              <TableCell className='py-3 pr-4 align-middle'>
-                <div className='flex items-center gap-2'>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    onClick={() => setDetailTask(task)}
+                </TableCell>
+                <TableCell className='py-3 align-middle'>
+                  <Badge
+                    variant={STATUS_VARIANT[task.status]}
+                    className={cn('gap-1.5', STATUS_CLASS_NAME[task.status])}
                   >
-                    <Eye
-                      data-icon='inline-start'
-                      className='size-3.5'
+                    <span
+                      className={cn(
+                        'size-1.5 rounded-full',
+                        STATUS_DOT_CLASS_NAME[task.status]
+                      )}
                       aria-hidden='true'
                     />
-                    {t('View')}
-                  </Button>
-                  {task.error ? (
-                    <span
-                      className='text-destructive max-w-[130px] truncate text-xs'
-                      title={task.error}
-                    >
-                      {task.error}
+                    {t(task.status)}
+                  </Badge>
+                </TableCell>
+                <TableCell className='py-3 align-middle'>
+                  <div className='flex items-center gap-2'>
+                    <Progress
+                      value={progress ?? 0}
+                      className={cn(
+                        'w-24',
+                        PROGRESS_BAR_CLASS_NAME[task.status]
+                      )}
+                    />
+                    <span className='text-muted-foreground w-10 text-right text-xs tabular-nums'>
+                      {progress === null ? '-' : `${progress}%`}
                     </span>
-                  ) : null}
-                </div>
-              </TableCell>
-              {/* CUSTOM END */}
-            </TableRow>
-          )
-        })}
-      </TableBody>
-    </StaticDataTable>
+                  </div>
+                </TableCell>
+                <TableCell className='text-muted-foreground max-w-[280px] truncate py-3 align-middle font-mono text-xs'>
+                  {task.locked_by || '-'}
+                </TableCell>
+                <TableCell
+                  className='text-muted-foreground py-3 align-middle text-xs whitespace-nowrap'
+                  title={formatTimestampToDate(task.updated_at)}
+                >
+                  {formatTimestampRelative(
+                    task.updated_at,
+                    'seconds',
+                    toIntlLocale(i18n.language)
+                  )}
+                </TableCell>
+                {/* CUSTOM START: 详情列改为「查看」按钮 + 弹框 */}
+                <TableCell className='py-3 pr-4 align-middle'>
+                  <div className='flex items-center gap-2'>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      onClick={() => setDetailTask(task)}
+                    >
+                      <Eye
+                        data-icon='inline-start'
+                        className='size-3.5'
+                        aria-hidden='true'
+                      />
+                      {t('View')}
+                    </Button>
+                    {task.error ? (
+                      <span
+                        className='text-destructive max-w-[130px] truncate text-xs'
+                        title={task.error}
+                      >
+                        {task.error}
+                      </span>
+                    ) : null}
+                  </div>
+                </TableCell>
+                {/* CUSTOM END */}
+              </TableRow>
+            )
+          })}
+        </TableBody>
+      </StaticDataTable>
       {/* CUSTOM START: 任务运行详情弹框 */}
       <TaskDetailDialog
         task={detailTask}

@@ -11,126 +11,41 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
-// RegisterScheduledSystemTasks wires the periodic channel test, upstream model
-// update, and async task polling (Midjourney / Suno / video) jobs into the
-// system task framework so a DB lease dedups execution across multiple master
-// instances and each run is recorded as one task row. Call this before
-// service.StartSystemTaskRunner.
+// RegisterScheduledSystemTasks wires the periodic channel test, balance update,
+// upstream model update, async task polling (Midjourney / Suno / video) and
+// task history cleanup jobs into the system task framework so a DB lease
+// dedups execution across multiple master instances and each run is recorded
+// as one task row. Call this before service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
+	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
-	service.RegisterSystemTaskHandler(kiteCreditsHandler{})
-	// ===== CUSTOM START: Dahl key 维护任务 =====
-	service.RegisterSystemTaskHandler(dahlKeyMaintenanceHandler{})
-	// ===== CUSTOM END =====
-	// ===== CUSTOM START: atria key 池回收 =====
-	service.RegisterSystemTaskHandler(atriaKeyRecoveryHandler{})
-	// ===== CUSTOM END =====
+	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
 }
 
-// ===== CUSTOM START: atria key 池回收 =====
+// systemTaskCleanupHandler deletes, once a day, the finished system tasks
+// older than the configured retention.
+type systemTaskCleanupHandler struct{}
 
-// atriaKeyRecoveryHandler re-enables atria keys the upstream is willing to serve
-// again but that are still sitting in the auto-disabled state. Only status=3
-// keys are probed and only a 2xx probe re-enables one, so the job can never
-// disable a key and never overrules a manual (status=2) disable.
-//
-// Disabled by default: the upstream pool (channel 10864) was fully drained on
-// 2026-10-14 — every key auto-disabled by permanent 429 quota exhaustion, so
-// recovery probes have had nothing to enable since. Set
-// ATRIA_KEY_RECOVERY_TASK_ENABLED=true if the keys are refilled.
-type atriaKeyRecoveryHandler struct{}
+func (systemTaskCleanupHandler) Type() string { return model.SystemTaskTypeCleanup }
 
-func (atriaKeyRecoveryHandler) Type() string { return model.SystemTaskTypeAtriaKeyRecovery }
+func (systemTaskCleanupHandler) Enabled() bool { return true }
 
-func (atriaKeyRecoveryHandler) Enabled() bool {
-	return common.GetEnvOrDefaultBool("ATRIA_KEY_RECOVERY_TASK_ENABLED", false)
-}
+func (systemTaskCleanupHandler) Interval() time.Duration { return 24 * time.Hour }
 
-func (atriaKeyRecoveryHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("ATRIA_KEY_RECOVERY_INTERVAL_MINUTES", 360)
-	if minutes < 1 {
-		minutes = 360
-	}
-	return time.Duration(minutes) * time.Minute
-}
+func (systemTaskCleanupHandler) NewPayload() any { return nil }
 
-func (atriaKeyRecoveryHandler) NewPayload() any { return nil }
-
-func (atriaKeyRecoveryHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	summary, err := service.RunAtriaKeyRecovery(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
+func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	days := max(operation_setting.GetSystemTaskSetting().RetentionDays, 1)
+	deleted, err := model.DeleteFinishedSystemTasks(ctx, common.GetTimestamp()-int64(days)*24*60*60)
+	status := model.SystemTaskStatusSucceeded
 	if err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
-		return
+		status = model.SystemTaskStatusFailed
 	}
-	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
 }
-
-// ===== CUSTOM END =====
-
-// kiteCreditsHandler periodically checks Kite Delayed credits and disables
-// keys that are at or below the configured safety threshold.
-type kiteCreditsHandler struct{}
-
-func (kiteCreditsHandler) Type() string { return model.SystemTaskTypeKiteCredits }
-
-func (kiteCreditsHandler) Enabled() bool {
-	return common.GetEnvOrDefaultBool("KITE_CREDITS_TASK_ENABLED", true)
-}
-
-func (kiteCreditsHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("KITE_CREDITS_TASK_INTERVAL_MINUTES", 60)
-	if minutes < 1 {
-		minutes = 60
-	}
-	return time.Duration(minutes) * time.Minute
-}
-
-func (kiteCreditsHandler) NewPayload() any { return nil }
-
-func (kiteCreditsHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	summary, err := service.RunKiteCreditsScan(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
-	if err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
-		return
-	}
-	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
-}
-
-// ===== CUSTOM START: Dahl key 维护任务 =====
-// dahlKeyMaintenanceHandler periodically checks dahl key balances, disables
-// keys below the safety threshold, and sends one tiny completion to keys that
-// have been idle long enough to risk dahl's 7-day inactivity burn.
-type dahlKeyMaintenanceHandler struct{}
-
-func (dahlKeyMaintenanceHandler) Type() string { return model.SystemTaskTypeDahlKeyMaintenance }
-
-func (dahlKeyMaintenanceHandler) Enabled() bool {
-	return common.GetEnvOrDefaultBool("DAHL_KEY_MAINTENANCE_TASK_ENABLED", true)
-}
-
-func (dahlKeyMaintenanceHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("DAHL_KEY_MAINTENANCE_INTERVAL_MINUTES", 60)
-	if minutes < 1 {
-		minutes = 60
-	}
-	return time.Duration(minutes) * time.Minute
-}
-
-func (dahlKeyMaintenanceHandler) NewPayload() any { return nil }
-
-func (dahlKeyMaintenanceHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	summary, err := service.RunDahlKeyMaintenance(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
-	if err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
-		return
-	}
-	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
-}
-
-// ===== CUSTOM END =====
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and
 // cadence still come from the monitor settings; only the execution path moved
@@ -172,6 +87,32 @@ func (channelTestHandler) Run(ctx context.Context, task *model.SystemTask, runne
 	summary, err := runChannelTestTask(ctx, payload.Mode, payload.Notify, service.NewSystemTaskProgressReporter(task, runnerID))
 	if err != nil {
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
+// channelBalanceHandler runs an update of all balances, queued by an
+// administrator or every CHANNEL_UPDATE_FREQUENCY minutes when that is set.
+// Its progress is the task's state, so every node can show it.
+type channelBalanceHandler struct{}
+
+func (channelBalanceHandler) Type() string { return model.SystemTaskTypeChannelBalance }
+
+func (channelBalanceHandler) Enabled() bool {
+	return common.GetEnvOrDefault("CHANNEL_UPDATE_FREQUENCY", 0) > 0
+}
+
+func (channelBalanceHandler) Interval() time.Duration {
+	return time.Duration(common.GetEnvOrDefault("CHANNEL_UPDATE_FREQUENCY", 0)) * time.Minute
+}
+
+func (channelBalanceHandler) NewPayload() any { return nil }
+
+func (channelBalanceHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	summary, err := updateAllChannelsBalance(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
 		return
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)

@@ -202,62 +202,6 @@ function addRequiredIssue(
   })
 }
 
-// ===== CUSTOM START: 上游错误改写规则（error_rewrite）表单校验 =====
-// Upstream error rewrite rules are edited as a structured list, so the element
-// shape stays permissive here and every constraint is reported from
-// superRefine with a rule index — that keeps the message on the `error_rewrite`
-// field itself instead of a nested path the FormMessage cannot render.
-const errorRewriteRuleSchema = z.object({
-  match: z.string().optional(),
-  status_code: z.number().optional(),
-  message: z.string().optional(),
-  code: z.string().optional(),
-  skip_retry: z.boolean().optional(),
-})
-
-function validateErrorRewriteRules(
-  ctx: z.RefinementCtx,
-  rules: z.infer<typeof errorRewriteRuleSchema>[] | undefined
-): void {
-  const list = rules ?? []
-  const seenMatches = new Map<string, number>()
-  list.forEach((rule, index) => {
-    const match = String(rule?.match ?? '').trim()
-    if (!match) {
-      addRequiredIssue(
-        ctx,
-        'error_rewrite',
-        `Rewrite rule ${index + 1}: match text is required`
-      )
-      return
-    }
-    const normalized = match.toLowerCase()
-    const firstIndex = seenMatches.get(normalized)
-    if (firstIndex !== undefined) {
-      addRequiredIssue(
-        ctx,
-        'error_rewrite',
-        `Rewrite rule ${index + 1}: match text duplicates rule ${firstIndex + 1}`
-      )
-      return
-    }
-    seenMatches.set(normalized, index)
-
-    const statusCode = Number(rule?.status_code)
-    if (
-      rule?.status_code !== undefined &&
-      (!Number.isInteger(statusCode) || statusCode < 400 || statusCode > 599)
-    ) {
-      addRequiredIssue(
-        ctx,
-        'error_rewrite',
-        `Rewrite rule ${index + 1}: status code must be between 400 and 599`
-      )
-    }
-  })
-}
-// ===== CUSTOM END =====
-
 export const channelFormSchema = z
   .object({
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
@@ -265,6 +209,7 @@ export const channelFormSchema = z
     base_url: z.string().optional(),
     task_plugin_key: z.string().optional(),
     task_extend_plugin_keys: z.array(z.string()).optional(),
+    request_plugins: z.array(z.string()).optional(),
     key: z.string(),
     openai_organization: z.string().optional(),
     models: z.string().min(1, ERROR_MESSAGES.REQUIRED_MODELS),
@@ -317,9 +262,6 @@ export const channelFormSchema = z
     batch_add_set_key_prefix_2_name: z.boolean().optional(),
     key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
     // Channel extra settings (stored in setting JSON, not sent directly)
-    // ===== CUSTOM START: response_model_name 开关 =====
-    response_model_name: z.boolean().optional(),
-    // ===== CUSTOM END =====
     force_format: z.boolean().optional(),
     thinking_to_content: z.boolean().optional(),
     proxy: z
@@ -329,6 +271,7 @@ export const channelFormSchema = z
     http_protocol: z.enum(['auto', 'http1']).optional(),
     http2_connection_shards: z.number().int().optional(),
     tls_insecure_skip_verify: z.boolean().optional(),
+    no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -355,10 +298,16 @@ export const channelFormSchema = z
     upstream_model_update_check_enabled: z.boolean().optional(),
     upstream_model_update_auto_sync_enabled: z.boolean().optional(),
     upstream_model_update_ignored_models: z.string().optional(),
-    // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-    // Upstream error rewrite rules (stored in settings JSON)
-    error_rewrite: z.array(errorRewriteRuleSchema).optional(),
-    // ===== CUSTOM END =====
+    // The bound plugin's channel settings (type 61, stored in settings JSON)
+    plugin_config: z.record(z.string(), z.unknown()).optional(),
+    // Switches of the bound plugin's relay routes that differ from their
+    // defaults (type 61, stored in settings JSON)
+    plugin_routes: z.record(z.string(), z.boolean()).optional(),
+    // Their values as typed, null until edited (not sent to backend)
+    plugin_config_draft: z
+      .record(z.string(), z.unknown())
+      .nullable()
+      .optional(),
   })
   .superRefine((data, ctx) => {
     if (
@@ -485,10 +434,6 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
       )
     }
-
-    // ===== CUSTOM START: 上游错误改写规则校验 =====
-    validateErrorRewriteRules(ctx, data.error_rewrite)
-    // ===== CUSTOM END =====
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -503,6 +448,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   base_url: '',
   task_plugin_key: '',
   task_extend_plugin_keys: [],
+  request_plugins: [],
   key: '',
   openai_organization: '',
   models: '',
@@ -526,15 +472,13 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   batch_add_set_key_prefix_2_name: false,
   key_mode: 'append',
   // Channel extra settings
-  // ===== CUSTOM START: response_model_name 开关 =====
-  response_model_name: false,
-  // ===== CUSTOM END =====
   force_format: false,
   thinking_to_content: false,
   proxy: '',
   http_protocol: HTTP_PROTOCOL_AUTO,
   http2_connection_shards: 1,
   tls_insecure_skip_verify: false,
+  no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
@@ -561,9 +505,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
-  // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-  error_rewrite: [],
-  // ===== CUSTOM END =====
+  plugin_config: {},
+  plugin_routes: {},
+  plugin_config_draft: null,
 }
 
 // ============================================================================
@@ -578,17 +522,16 @@ export function transformChannelToFormDefaults(
 ): ChannelFormValues {
   // Parse channel extra settings from setting field
   let extraSettings = {
-    // ===== CUSTOM START: response_model_name 开关 =====
-    response_model_name: false,
-    // ===== CUSTOM END =====
     task_plugin_key: '',
     task_extend_plugin_keys: [] as string[],
+    request_plugins: [] as string[],
     force_format: false,
     thinking_to_content: false,
     proxy: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
     tls_insecure_skip_verify: false,
+    no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
@@ -603,17 +546,20 @@ export function transformChannelToFormDefaults(
         parsed.http2_connection_shards
       )
       extraSettings = {
-        // ===== CUSTOM START: response_model_name 开关 =====
-        response_model_name: parsed.response_model_name === true,
-        // ===== CUSTOM END =====
         task_plugin_key: parsed.task_plugin_key || '',
         task_extend_plugin_keys: readTaskExtendPluginKeys(channel.type, parsed),
+        request_plugins: Array.isArray(parsed.request_plugins)
+          ? parsed.request_plugins.filter(
+              (id: unknown): id is string => typeof id === 'string'
+            )
+          : [],
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
         proxy: parsed.proxy || '',
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
+        no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -647,9 +593,8 @@ export function transformChannelToFormDefaults(
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
-  // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-  let errorRewriteRules: z.infer<typeof errorRewriteRuleSchema>[] = []
-  // ===== CUSTOM END =====
+  let pluginConfig: Record<string, unknown> = {}
+  let pluginRoutes: Record<string, boolean> = {}
 
   if (channel.settings) {
     try {
@@ -683,26 +628,16 @@ export function transformChannelToFormDefaults(
       if (parsed.advanced_custom) {
         advancedCustom = stringifyAdvancedCustomConfig(parsed.advanced_custom)
       }
-      // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-      const rawErrorRewriteRules: unknown[] = Array.isArray(
-        parsed.error_rewrite
-      )
-        ? parsed.error_rewrite
-        : []
-      errorRewriteRules = rawErrorRewriteRules
-        .filter(
-          (rule): rule is Record<string, unknown> =>
-            typeof rule === 'object' && rule !== null && !Array.isArray(rule)
+      if (isJsonObjectValue(parsed.plugin_config)) {
+        pluginConfig = parsed.plugin_config
+      }
+      if (isJsonObjectValue(parsed.plugin_routes)) {
+        pluginRoutes = Object.fromEntries(
+          Object.entries(parsed.plugin_routes).filter(
+            (entry): entry is [string, boolean] => typeof entry[1] === 'boolean'
+          )
         )
-        .map((rule) => ({
-          match: typeof rule.match === 'string' ? rule.match : '',
-          status_code:
-            typeof rule.status_code === 'number' ? rule.status_code : undefined,
-          message: typeof rule.message === 'string' ? rule.message : '',
-          code: typeof rule.code === 'string' ? rule.code : '',
-          skip_retry: rule.skip_retry === true,
-        }))
-      // ===== CUSTOM END =====
+      }
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to parse channel settings:', error)
@@ -758,9 +693,9 @@ export function transformChannelToFormDefaults(
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
-    // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-    error_rewrite: errorRewriteRules,
-    // ===== CUSTOM END =====
+    plugin_config: pluginConfig,
+    plugin_routes: pluginRoutes,
+    plugin_config_draft: null,
   }
 }
 
@@ -769,9 +704,6 @@ export function transformChannelToFormDefaults(
  */
 export function buildSettingJSON(formData: ChannelFormValues): string {
   const settingObj: Record<string, unknown> = {
-    // ===== CUSTOM START: response_model_name 开关 =====
-    response_model_name: formData.response_model_name === true,
-    // ===== CUSTOM END =====
     task_plugin_key:
       formData.type === CHANNEL_TYPE_TASK_PLUGIN
         ? formData.task_plugin_key?.trim() || ''
@@ -781,12 +713,17 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.task_extend_plugin_keys?.length
         ? formData.task_extend_plugin_keys
         : undefined,
+    request_plugins: formData.request_plugins?.length
+      ? formData.request_plugins
+      : undefined,
     force_format: formData.force_format || false,
     thinking_to_content: formData.thinking_to_content || false,
     proxy: formData.proxy?.trim() || '',
     pass_through_body_enabled: formData.pass_through_body_enabled === true,
+    // A plugin channel shows the switch only when its plugin can serve it.
     responses_websocket_enabled:
-      supportsResponsesWebSocket(formData.type) &&
+      (supportsResponsesWebSocket(formData.type) ||
+        formData.type === CHANNEL_TYPE_TASK_PLUGIN) &&
       formData.responses_websocket_enabled === true,
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
@@ -806,6 +743,9 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.tls_insecure_skip_verify === true) {
     settingObj.tls_insecure_skip_verify = true
+  }
+  if (formData.no_charge_empty_failure === true) {
+    settingObj.no_charge_empty_failure = true
   }
 
   return JSON.stringify(settingObj)
@@ -926,8 +866,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   settingsObj.disable_task_polling_sleep =
     formData.disable_task_polling_sleep === true
 
-  // Upstream model update settings (for model-fetchable channel types)
-  if (MODEL_FETCHABLE_TYPES.has(formData.type)) {
+  // Upstream model update settings (for model-fetchable channel types; a
+  // plugin channel shows them when its plugin can list models)
+  if (
+    MODEL_FETCHABLE_TYPES.has(formData.type) ||
+    formData.type === CHANNEL_TYPE_TASK_PLUGIN
+  ) {
     settingsObj.upstream_model_update_check_enabled =
       formData.upstream_model_update_check_enabled === true
     settingsObj.upstream_model_update_auto_sync_enabled =
@@ -963,43 +907,23 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.advanced_custom
   }
 
-  // ===== CUSTOM START: 上游错误改写规则（error_rewrite） =====
-  // Upstream error rewrite rules apply to every channel type. Blank rules are
-  // dropped and unset optional fields are omitted, so the stored JSON matches
-  // the shape the backend expects.
-  const errorRewriteRules = (formData.error_rewrite ?? [])
-    .map((rule) => {
-      const normalized: Record<string, unknown> = {
-        match: String(rule?.match ?? '').trim(),
-      }
-      const statusCode = Number(rule?.status_code)
-      if (
-        Number.isInteger(statusCode) &&
-        statusCode >= 400 &&
-        statusCode <= 599
-      ) {
-        normalized.status_code = statusCode
-      }
-      const message = String(rule?.message ?? '').trim()
-      if (message) {
-        normalized.message = message
-      }
-      const code = String(rule?.code ?? '').trim()
-      if (code) {
-        normalized.code = code
-      }
-      if (rule?.skip_retry === true) {
-        normalized.skip_retry = true
-      }
-      return normalized
-    })
-    .filter((rule) => rule.match)
-  if (errorRewriteRules.length > 0) {
-    settingsObj.error_rewrite = errorRewriteRules
+  // Only set values are kept; the plugin's defaults apply to the rest.
+  if (
+    formData.type === CHANNEL_TYPE_TASK_PLUGIN &&
+    Object.keys(formData.plugin_config ?? {}).length > 0
+  ) {
+    settingsObj.plugin_config = formData.plugin_config
   } else {
-    delete settingsObj.error_rewrite
+    delete settingsObj.plugin_config
   }
-  // ===== CUSTOM END =====
+  if (
+    formData.type === CHANNEL_TYPE_TASK_PLUGIN &&
+    Object.keys(formData.plugin_routes ?? {}).length > 0
+  ) {
+    settingsObj.plugin_routes = formData.plugin_routes
+  } else {
+    delete settingsObj.plugin_routes
+  }
 
   return JSON.stringify(settingsObj)
 }

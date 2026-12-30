@@ -17,22 +17,17 @@ func formatNotifyType(channelId int, status int) string {
 	return fmt.Sprintf("%s_%d_%d", dto.NotifyTypeChannelUpdate, channelId, status)
 }
 
-func shouldCloseActiveWebSocketsAfterDisable(channelId int) bool {
+func shouldCloseActiveWebSocketsAfterDisable(channelId int) (bool, *model.Channel) {
 	channel, err := model.GetChannelById(channelId, true)
 	if err != nil {
 		common.SysLog(common.LogText("failed to check channel status before closing active websockets: channel_id=%d, error=%v", channelId, err))
-		return true
+		return true, nil
 	}
-	return channel.Status != common.ChannelStatusEnabled
+	return channel.Status != common.ChannelStatusEnabled, channel
 }
 
 // disable & notify
 func DisableChannel(channelError types.ChannelError, reason string) {
-	DisableChannelUntil(channelError, reason, 0)
-}
-
-// ===== CUSTOM START: 临时禁用支持（until>0 到期自动恢复）=====
-func DisableChannelUntil(channelError types.ChannelError, reason string, until int64) {
 	common.SysLog(common.LogText("channel %q (#%d) failed, disabling it, reason: %s", channelError.ChannelName, channelError.ChannelId, common.LocalLogPreview(reason)))
 
 	// 检查是否启用自动禁用功能
@@ -41,34 +36,21 @@ func DisableChannelUntil(channelError types.ChannelError, reason string, until i
 		return
 	}
 
-	var success bool
-	if until > 0 {
-		changed, err := model.DisableChannelKeyUntil(channelError.ChannelId, channelError.UsingKey, reason, until)
-		if err != nil {
-			common.SysError(fmt.Sprintf("failed to temporarily disable channel #%d: %v", channelError.ChannelId, err))
-		}
-		success = changed
-	} else {
-		success = model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
-	}
+	success := model.UpdateChannelStatus(channelError.ChannelId, channelError.UsingKey, common.ChannelStatusAutoDisabled, reason)
 	if success {
-		if shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId) {
+		closeWebSockets, channel := shouldCloseActiveWebSocketsAfterDisable(channelError.ChannelId)
+		if closeWebSockets {
 			CloseActiveWebSocketsForChannel(channelError.ChannelId, ChannelDisabledCloseReason)
 		}
 		params := map[string]any{"Name": channelError.ChannelName, "Id": channelError.ChannelId, "Reason": reason}
 		NotifyChannelWatchers(formatNotifyType(channelError.ChannelId, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
-			subject := i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params)
-			content := i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
-			// 临时禁用时在通知里附带预计恢复时间
-			if until > 0 {
-				content = fmt.Sprintf("%s，预计恢复时间：%s", content, time.Unix(until, 0).Format(time.RFC3339))
-			}
-			return subject, content
+			return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
 		})
+		if common.IsMasterNode && channel != nil {
+			scheduledPlugins.disabled(channel, channelError.UsingKey, time.Now())
+		}
 	}
 }
-
-// ===== CUSTOM END =====
 
 func EnableChannel(channelId int, usingKey string, channelName string) {
 	success := model.UpdateChannelStatus(channelId, usingKey, common.ChannelStatusEnabled, "")
@@ -81,19 +63,21 @@ func EnableChannel(channelId int, usingKey string, channelName string) {
 }
 
 func ShouldDisableChannel(err *types.NewAPIError) bool {
-	if err == nil {
-		return false
-	}
-	// Explicit provider-scoped disable signals are independent of the global
-	// status-code/keyword auto-disable switch.
-	if types.IsChannelAutoDisableError(err) {
-		return true
-	}
 	if !common.AutomaticDisableChannelEnabled {
 		return false
 	}
-	if types.IsChannelError(err) {
+	if err == nil {
+		return false
+	}
+	// Channel key and config errors fail for every request, so they disable.
+	// Errors new-api raised itself never do: the request may not have reached
+	// the upstream, and their message can carry client input that would
+	// otherwise match a disable keyword.
+	switch RelayErrorSource(err) {
+	case "channel":
 		return true
+	case "local":
+		return false
 	}
 	if types.IsSkipRetryError(err) {
 		return false
@@ -102,19 +86,9 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 		return true
 	}
 
-	keywords := operation_setting.AutomaticDisableKeywords
 	lowerMessage := strings.ToLower(err.Error())
-	if search, _ := AcSearch(lowerMessage, keywords, true); search {
-		return true
-	}
-	// Upstreams answering with a non-JSON body degrade err.Error() to a generic
-	// "bad response status code N" that carries no keyword at all. Fall back to the
-	// captured upstream body before concluding the channel must stay enabled.
-	if body := err.UpstreamBody(); body != "" {
-		search, _ := AcSearch(strings.ToLower(body), keywords, true)
-		return search
-	}
-	return false
+	search, _ := AcSearch(lowerMessage, operation_setting.AutomaticDisableKeywords, true)
+	return search
 }
 
 func ShouldEnableChannel(newAPIError *types.NewAPIError, status int) bool {

@@ -21,13 +21,8 @@ type OpenAIErrorWithStatusCode struct {
 }
 
 type GeneralErrorResponse struct {
-	Error   json.RawMessage `json:"error"`
-	Message string          `json:"message"`
-	// ===== CUSTOM START: 有些上游把 message/type/code 放在顶层而不是 error 对象里 =====
-	Type  string `json:"type"`
-	Param string `json:"param"`
-	Code  any    `json:"code"`
-	// ===== CUSTOM END =====
+	Error    json.RawMessage `json:"error"`
+	Message  string          `json:"message"`
 	Msg      string          `json:"msg"`
 	Err      string          `json:"err"`
 	ErrorMsg string          `json:"error_msg"`
@@ -51,17 +46,6 @@ func (e GeneralErrorResponse) TryToOpenAIError() *types.OpenAIError {
 			return &openAIError
 		}
 	}
-	// ===== CUSTOM START: 顶层 message/type/code 形态的上游错误 =====
-	if e.Message != "" && (e.Type != "" || e.Code != nil) {
-		return &types.OpenAIError{
-			Message:  e.Message,
-			Type:     e.Type,
-			Param:    e.Param,
-			Code:     e.Code,
-			Metadata: e.Metadata,
-		}
-	}
-	// ===== CUSTOM END =====
 	return nil
 }
 

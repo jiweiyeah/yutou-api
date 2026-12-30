@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Crown, CalendarClock, Package } from 'lucide-react'
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -66,33 +66,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
   const { t } = useTranslation()
   const { currency, disableSubscriptionBalancePayment } = useSystemConfig()
   const [paying, setPaying] = useState(false)
-  const [selectedEpayMethod, setSelectedEpayMethod] = useState('')
-
-  // ===== CUSTOM START: 初始选中值需按 plan 是否支持 waffo_pancake 过滤 =====
-  useEffect(() => {
-    if (!props.open) {
-      setSelectedEpayMethod('')
-      return
-    }
-    const currentPlan = props.plan?.plan
-    if (!currentPlan) return
-    const currentHasWaffoPancake =
-      props.enableWaffoPancake && !!currentPlan.waffo_pancake_product_id
-    const methods = (props.epayMethods || []).filter((m) => {
-      if (m.type === 'waffo_pancake') return currentHasWaffoPancake
-      return props.enableOnlineTopUp
-    })
-    if (methods.length > 0) {
-      setSelectedEpayMethod(methods[0].type)
-    }
-  }, [
-    props.open,
-    props.epayMethods,
-    props.plan,
-    props.enableWaffoPancake,
-    props.enableOnlineTopUp,
-  ])
-  // ===== CUSTOM END =====
+  const [preferredEpayMethod, setPreferredEpayMethod] = useState('')
 
   const plan = props.plan?.plan
   if (!plan) return null
@@ -106,6 +80,11 @@ export function SubscriptionPurchaseDialog(props: Props) {
     if (m.type === 'waffo_pancake') return hasWaffoPancake
     return props.enableOnlineTopUp
   })
+  const selectedEpayMethod = availableEpayMethods.some(
+    (method) => method.type === preferredEpayMethod
+  )
+    ? preferredEpayMethod
+    : (availableEpayMethods[0]?.type ?? '')
   const hasEpay = availableEpayMethods.length > 0
   // ===== CUSTOM END =====
   const hasAnyPayment = hasStripe || hasCreem || hasWaffoPancake || hasEpay
@@ -126,6 +105,11 @@ export function SubscriptionPurchaseDialog(props: Props) {
     (props.purchaseLimit || 0) > 0 &&
     (props.purchaseCount || 0) >= (props.purchaseLimit || 0)
 
+  const handleOpenChange = (open: boolean) => {
+    if (!open) setPreferredEpayMethod('')
+    props.onOpenChange(open)
+  }
+
   const handlePayStripe = async () => {
     setPaying(true)
     try {
@@ -133,7 +117,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
       if (res.message === 'success' && res.data?.pay_link) {
         window.open(res.data.pay_link, '_blank')
         toast.success(t('Payment page opened'))
-        props.onOpenChange(false)
+        handleOpenChange(false)
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -151,7 +135,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
       if (res.message === 'success' && res.data?.checkout_url) {
         window.open(res.data.checkout_url, '_blank')
         toast.success(t('Payment page opened'))
-        props.onOpenChange(false)
+        handleOpenChange(false)
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -220,7 +204,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
         form.submit()
         document.body.removeChild(form)
         toast.success(t('Payment initiated'))
-        props.onOpenChange(false)
+        handleOpenChange(false)
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -242,7 +226,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
       if (res.success) {
         toast.success(t('Subscription purchased successfully'))
         void props.onPurchaseSuccess?.()
-        props.onOpenChange(false)
+        handleOpenChange(false)
       } else {
         handleServerError(res, t('Payment request failed'))
       }
@@ -256,7 +240,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
   return (
     <Dialog
       open={props.open}
-      onOpenChange={props.onOpenChange}
+      onOpenChange={handleOpenChange}
       title={
         <>
           <Crown className='h-5 w-5' />
@@ -348,7 +332,9 @@ export function SubscriptionPurchaseDialog(props: Props) {
             ) : (
               insufficientBalance && (
                 <Alert variant='destructive'>
-                  <AlertDescription>{t('Insufficient balance')}</AlertDescription>
+                  <AlertDescription>
+                    {t('Insufficient balance')}
+                  </AlertDescription>
                 </Alert>
               )
             )}
@@ -356,7 +342,10 @@ export function SubscriptionPurchaseDialog(props: Props) {
               variant='outline'
               onClick={handlePayBalance}
               disabled={
-                paying || limitReached || !allowBalancePay || insufficientBalance
+                paying ||
+                limitReached ||
+                !allowBalancePay ||
+                insufficientBalance
               }
             >
               {t('Pay with Balance')}
@@ -403,7 +392,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
                     label: m.name || m.type,
                   }))}
                   value={selectedEpayMethod}
-                  onValueChange={(v) => v !== null && setSelectedEpayMethod(v)}
+                  onValueChange={(v) => v !== null && setPreferredEpayMethod(v)}
                   disabled={limitReached}
                   className='flex-1'
                 />

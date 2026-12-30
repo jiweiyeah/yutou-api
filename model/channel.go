@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -9,10 +11,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -58,38 +62,22 @@ type Channel struct {
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
+	// BalanceDetail is the last balance query in channel responses; see
+	// GetBalanceDetail.
+	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
 
 type ChannelInfo struct {
-	IsMultiKey             bool           `json:"is_multi_key"`                        // 是否多Key模式
-	MultiKeySize           int            `json:"multi_key_size"`                      // 多Key模式下的Key数量
-	MultiKeyStatusList     map[int]int    `json:"multi_key_status_list"`               // key状态列表，key index -> status
-	MultiKeyDisabledReason map[int]string `json:"multi_key_disabled_reason,omitempty"` // key禁用原因列表，key index -> reason
-	MultiKeyDisabledTime   map[int]int64  `json:"multi_key_disabled_time,omitempty"`   // key禁用时间列表，key index -> time
-	MultiKeyDisabledUntil  map[int]int64  `json:"multi_key_disabled_until,omitempty"`  // 临时自动禁用截止时间，key index -> time
-	// ===== CUSTOM START: Dahl key 维护快照 =====
-	MultiKeyHealth map[string]ChannelKeyHealth `json:"multi_key_health,omitempty"` // key健康快照，key hash -> health
-	// ===== CUSTOM END =====
-	AutoDisabledUntil    int64                 `json:"auto_disabled_until,omitempty"` // 单Key临时自动禁用截止时间
-	MultiKeyPollingIndex int                   `json:"multi_key_polling_index"`       // 多Key模式下轮询的key索引
-	MultiKeyMode         constant.MultiKeyMode `json:"multi_key_mode"`
+	IsMultiKey             bool                  `json:"is_multi_key"`                        // 是否多Key模式
+	MultiKeySize           int                   `json:"multi_key_size"`                      // 多Key模式下的Key数量
+	MultiKeyStatusList     map[int]int           `json:"multi_key_status_list"`               // key状态列表，key index -> status
+	MultiKeyDisabledReason map[int]string        `json:"multi_key_disabled_reason,omitempty"` // key禁用原因列表，key index -> reason
+	MultiKeyDisabledTime   map[int]int64         `json:"multi_key_disabled_time,omitempty"`   // key禁用时间列表，key index -> time
+	MultiKeyPollingIndex   int                   `json:"multi_key_polling_index"`             // 多Key模式下轮询的key索引
+	MultiKeyMode           constant.MultiKeyMode `json:"multi_key_mode"`
 }
-
-// ===== CUSTOM START: Dahl key 维护快照 =====
-// ChannelKeyHealth is the persisted per-key maintenance snapshot. It is keyed
-// by a short hash of the upstream key instead of its index so editing,
-// deleting, or reordering the key list cannot attach stale health data to a
-// different key.
-type ChannelKeyHealth struct {
-	Balance   int64 `json:"balance,omitempty"`
-	CheckedAt int64 `json:"checked_at,omitempty"`
-	LastUsed  int64 `json:"last_used,omitempty"`
-	LastProbe int64 `json:"last_probe,omitempty"`
-}
-
-// ===== CUSTOM END =====
 
 type ChannelSortOptions struct {
 	SortBy    string
@@ -374,25 +362,65 @@ func (channel *Channel) GetAutoBan() bool {
 	return *channel.AutoBan == 1
 }
 
-func (channel *Channel) Save() error {
-	return DB.Save(channel).Error
-}
+// ErrChannelOtherInfoBusy reports a channel whose other_info other writers
+// kept changing through every attempt of UpdateChannelOtherInfo.
+var ErrChannelOtherInfoBusy = errors.New("channel other_info kept changing during the update")
 
-// saveStatusState persists only the fields owned by the channel status flow.
-// Keeping this allowlist here prevents a stale channel snapshot from
-// overwriting credentials, accounting counters, or channel configuration.
-func (channel *Channel) saveStatusState() error {
-	if channel.Id == 0 {
-		return errors.New("channel ID is 0")
+const channelOtherInfoAttempts = 5
+
+// UpdateChannelOtherInfo runs update on the stored channel and writes the
+// other_info it leaves, with the columns update returns, only while the
+// stored other_info is still the one read. When another writer, on any node,
+// changed it in between, the channel is read again and update runs on that,
+// so neither change is lost: update may run more than once and must not wait
+// on the network. It returns nil to write nothing, and written reports a
+// write. Only the returned columns and other_info are written, so a stale
+// read never puts back the key, counters or settings. On SQLite, which serves
+// one node, the channel's key lock also keeps the locked updates of this
+// process out.
+func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[string]any, error)) (written bool, err error) {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		lock := sqliteChannelKeyLock(channelID)
+		lock.Lock()
+		defer lock.Unlock()
 	}
-	updates := map[string]any{
-		"status":     channel.Status,
-		"other_info": channel.OtherInfo,
+	for range channelOtherInfoAttempts {
+		var channel Channel
+		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
+			return false, err
+		}
+		read := channel.OtherInfo
+		updates, err := update(&channel)
+		if err != nil || updates == nil {
+			return false, err
+		}
+		updates["other_info"] = channel.OtherInfo
+		query := DB.Model(&Channel{}).Where("id = ?", channelID)
+		if read == "" {
+			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
+		} else {
+			query = query.Where("other_info = ?", read)
+		}
+		result := query.Updates(updates)
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected > 0 {
+			return true, nil
+		}
+		// MySQL counts changed rows only: when other_info is still the one
+		// read, the row matched and already held every value written.
+		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read {
+			var stored Channel
+			if err := DB.Select("other_info").First(&stored, "id = ?", channelID).Error; err != nil {
+				return false, err
+			}
+			if stored.OtherInfo == read {
+				return true, nil
+			}
+		}
 	}
-	if channel.ChannelInfo.IsMultiKey {
-		updates["channel_info"] = channel.ChannelInfo
-	}
-	return DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	return false, ErrChannelOtherInfoBusy
 }
 
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
@@ -502,7 +530,11 @@ func BatchInsertChannels(channels []Channel) error {
 			}
 		}
 	}
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
@@ -530,6 +562,7 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if err := tx.Commit().Error; err != nil {
 		return 0, err
 	}
+	BumpSyncTopic(SyncTopicChannels)
 	return deletedCount, nil
 }
 
@@ -578,21 +611,20 @@ func (channel *Channel) Insert() error {
 	if err != nil {
 		return err
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	err = channel.AddAbilities(nil)
 	return err
 }
 
+// Update writes an edited channel, all but its key: a key changes only through
+// UpdateChannelLocked, so an edit never writes back a key a refresh replaced
+// after the edit read it.
 func (channel *Channel) Update() error {
-	// If this is a multi-key channel, recalculate MultiKeySize based on the current key list to avoid inconsistency after editing keys
+	// If this is a multi-key channel, recalculate MultiKeySize based on the stored key list to avoid inconsistency after editing keys
 	if channel.ChannelInfo.IsMultiKey {
 		var keyStr string
-		if channel.Key != "" {
-			keyStr = channel.Key
-		} else {
-			// If key is not provided, read the existing key from the database
-			if existing, err := GetChannelById(channel.Id, true); err == nil {
-				keyStr = existing.Key
-			}
+		if existing, err := GetChannelById(channel.Id, true); err == nil {
+			keyStr = existing.Key
 		}
 		// Parse the key list (supports newline separation or JSON array)
 		keys := []string{}
@@ -620,19 +652,13 @@ func (channel *Channel) Update() error {
 				}
 			}
 		}
-		if channel.ChannelInfo.MultiKeyDisabledUntil != nil {
-			for idx := range channel.ChannelInfo.MultiKeyDisabledUntil {
-				if idx >= channel.ChannelInfo.MultiKeySize {
-					delete(channel.ChannelInfo.MultiKeyDisabledUntil, idx)
-				}
-			}
-		}
 	}
 	var err error
-	err = DB.Model(channel).Updates(channel).Error
+	err = DB.Model(channel).Omit("key").Updates(channel).Error
 	if err != nil {
 		return err
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	DB.Model(channel).First(channel, "id = ?", channel.Id)
 	err = channel.UpdateAbilities(nil)
 	return err
@@ -664,6 +690,7 @@ func (channel *Channel) Delete() error {
 	if err != nil {
 		return err
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	err = channel.DeleteAbilities()
 	return err
 }
@@ -704,6 +731,76 @@ func CleanupChannelPollingLocks() {
 	})
 }
 
+// sqlitePluginRefreshLocks serialize the credential refreshes of a channel on
+// SQLite, which serves one node: channel id -> chan struct{} of capacity one.
+var sqlitePluginRefreshLocks sync.Map
+
+// pluginRefreshLockSpace is the first key of the PostgreSQL advisory locks of
+// credential refreshes; the channel id is the second.
+const pluginRefreshLockSpace = 0x6e617069
+
+// WithPluginCredentialRefreshLock runs refresh while no other node or
+// goroutine refreshes a credential of the channel, so a refresh token goes out
+// once even when several nodes need a fresh credential at the same time. MySQL
+// holds a named lock and PostgreSQL a transaction advisory lock, each on a
+// connection of its own, and SQLite, which serves one node, a process lock.
+// None of them locks the channel row: no writer of the channel waits for the
+// network call refresh makes. ctx bounds the wait for the lock only.
+func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh func() error) error {
+	switch {
+	case common.UsingMainDatabase(common.DatabaseTypeMySQL):
+		name := fmt.Sprintf("new-api:plugin-refresh:%d", channelID)
+		wait := 0
+		if deadline, ok := ctx.Deadline(); ok {
+			wait = max(int(time.Until(deadline)/time.Second), 0)
+		}
+		db := DB.WithContext(ctx)
+		var refreshErr error
+		err := db.Connection(func(conn *gorm.DB) error {
+			var acquired sql.NullInt64
+			if err := conn.Raw("SELECT GET_LOCK(?, ?)", name, wait).Row().Scan(&acquired); err != nil {
+				return err
+			}
+			if acquired.Int64 != 1 {
+				refreshErr = ErrPluginRefreshLockTimeout
+				return nil
+			}
+			// The lock belongs to this connection until released, whatever
+			// happened to ctx meanwhile.
+			defer conn.WithContext(context.Background()).Exec("DO RELEASE_LOCK(?)", name)
+			refreshErr = refresh()
+			return nil
+		})
+		if err != nil {
+			return reportDirectDatabaseError(db, err)
+		}
+		return refreshErr
+	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
+		// The commit releases the lock; it must not fail because ctx ended
+		// while refresh ran.
+		return DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.WithContext(ctx).Exec("SELECT pg_advisory_xact_lock(?, ?)", pluginRefreshLockSpace, channelID).Error; err != nil {
+				return err
+			}
+			return refresh()
+		})
+	default:
+		value, _ := sqlitePluginRefreshLocks.LoadOrStore(channelID, make(chan struct{}, 1))
+		lock := value.(chan struct{})
+		select {
+		case lock <- struct{}{}:
+		case <-ctx.Done():
+			return ErrPluginRefreshLockTimeout
+		}
+		defer func() { <-lock }()
+		return refresh()
+	}
+}
+
+// ErrPluginRefreshLockTimeout reports a credential refresh that waited for
+// another refresh of the channel longer than it may.
+var ErrPluginRefreshLockTimeout = errors.New("timed out waiting for another credential refresh of the channel")
+
 func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason string) {
 	keys := channel.GetKeys()
 	if len(keys) == 0 {
@@ -733,12 +830,8 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 		}
 		if status == common.ChannelStatusEnabled {
 			delete(channel.ChannelInfo.MultiKeyStatusList, keyIndex)
-			delete(channel.ChannelInfo.MultiKeyDisabledReason, keyIndex)
-			delete(channel.ChannelInfo.MultiKeyDisabledTime, keyIndex)
-			delete(channel.ChannelInfo.MultiKeyDisabledUntil, keyIndex)
 		} else {
 			channel.ChannelInfo.MultiKeyStatusList[keyIndex] = status
-			delete(channel.ChannelInfo.MultiKeyDisabledUntil, keyIndex)
 			if channel.ChannelInfo.MultiKeyDisabledReason == nil {
 				channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
 			}
@@ -773,10 +866,19 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 	return false
 }
 
-func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) bool {
-	// ===== CUSTOM START: 性能监控 =====
-	RecordChannelStatusChange(status == common.ChannelStatusEnabled)
-	// ===== CUSTOM END =====
+func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
+	// A status set by hand names no key and is never an automatic disable; it
+	// reaches every node within seconds. An automatic change, a disable after a
+	// failure or the re-enable after a test of the key it used, is left to the
+	// periodic channel sync: the keys of busy channels change status often, and
+	// each bump reloads the whole channel cache on every node.
+	bump := usingKey == "" && status != common.ChannelStatusAutoDisabled
+	// Runs after the ability update deferred below.
+	defer func() {
+		if changed && bump {
+			BumpSyncTopic(SyncTopicChannels)
+		}
+	}()
 	if common.MemoryCacheEnabled {
 		channelStatusLock.Lock()
 		defer channelStatusLock.Unlock()
@@ -826,13 +928,18 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			}
 		}
 	}()
-	channel, err := GetChannelById(channelId, true)
-	if err != nil {
-		return false
-	} else {
+	// The status, the key statuses and the status reason are written from the
+	// stored row, keeping what another writer stores in other_info meanwhile.
+	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
+		shouldUpdateAbilities = false
 		// Check the stored row too, since this node's cache may be stale.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
-			return false
+			return nil, nil
+		}
+		// The master runs a plugin's scheduled hook when a key is disabled
+		// automatically, so another node's disable reaches it within seconds.
+		if status == common.ChannelStatusAutoDisabled && !common.IsMasterNode && channelPluginHasHook(channel, "scheduled") {
+			bump = true
 		}
 		// A manual channel operation must replace the exhaustion reason even
 		// when the status value is already manually disabled.
@@ -840,511 +947,52 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
 			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
 		if channel.Status == status && !overridesKeyExhaustion {
-			return false
+			return nil, nil
 		}
 
 		if channel.ChannelInfo.IsMultiKey {
 			beforeStatus := channel.Status
 			handlerMultiKeyUpdate(channel, usingKey, status, reason)
-			if beforeStatus != channel.Status {
-				shouldUpdateAbilities = true
-			}
+			shouldUpdateAbilities = beforeStatus != channel.Status
 		} else {
 			info := channel.GetOtherInfo()
 			info["status_reason"] = reason
 			info["status_time"] = common.GetTimestamp()
 			channel.SetOtherInfo(info)
 			channel.Status = status
-			channel.ChannelInfo.AutoDisabledUntil = 0
 			shouldUpdateAbilities = true
 		}
-		err = channel.saveStatusState()
-		if err != nil {
-			common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channel.Id, status, err))
-			return false
+		updates := map[string]any{"status": channel.Status}
+		if channel.ChannelInfo.IsMultiKey {
+			updates["channel_info"] = channel.ChannelInfo
 		}
-	}
-	return true
-}
-
-// DisableChannelKeyUntil auto-disables the selected key and optionally stores
-// the time at which a temporary upstream restriction is expected to expire.
-// The row lock keeps concurrent requests from overwriting key state or reset
-// metadata with stale channel snapshots.
-func DisableChannelKeyUntil(channelId int, usingKey string, reason string, until int64) (bool, error) {
-	channelStatusLock.Lock()
-	defer channelStatusLock.Unlock()
-	pollingLock := GetChannelPollingLock(channelId)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
-
-	var (
-		channel        Channel
-		previousStatus int
-		changed        bool
-	)
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).First(&channel, "id = ?", channelId).Error; err != nil {
-			return err
-		}
-		if channel.Status == common.ChannelStatusManuallyDisabled || !channel.GetAutoBan() {
-			return nil
-		}
-
-		previousStatus = channel.Status
-		now := common.GetTimestamp()
-		keys := channel.GetKeys()
-		if !channel.ChannelInfo.IsMultiKey {
-			if usingKey != "" && strings.TrimSpace(channel.Key) != strings.TrimSpace(usingKey) {
-				return nil
-			}
-			info := channel.GetOtherInfo()
-			currentUntil := channel.ChannelInfo.AutoDisabledUntil
-			currentReason, _ := info["status_reason"].(string)
-			if channel.Status == common.ChannelStatusAutoDisabled && currentUntil == until && currentReason == reason {
-				return nil
-			}
-			channel.Status = common.ChannelStatusAutoDisabled
-			channel.ChannelInfo.AutoDisabledUntil = until
-			info["status_reason"] = reason
-			info["status_time"] = now
-			channel.SetOtherInfo(info)
-			changed = true
-		} else {
-			keyIndex := -1
-			usingKey = strings.TrimSpace(usingKey)
-			for index, key := range keys {
-				if strings.TrimSpace(key) == usingKey {
-					keyIndex = index
-					break
-				}
-			}
-			if keyIndex < 0 {
-				return fmt.Errorf("channel %d key not found", channelId)
-			}
-			if channel.ChannelInfo.MultiKeyStatusList != nil {
-				if status, exists := channel.ChannelInfo.MultiKeyStatusList[keyIndex]; exists && status == common.ChannelStatusManuallyDisabled {
-					return nil
-				}
-			}
-			if channel.ChannelInfo.MultiKeyStatusList == nil {
-				channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
-			}
-			if channel.ChannelInfo.MultiKeyDisabledReason == nil {
-				channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
-			}
-			if channel.ChannelInfo.MultiKeyDisabledTime == nil {
-				channel.ChannelInfo.MultiKeyDisabledTime = make(map[int]int64)
-			}
-			if until > 0 && channel.ChannelInfo.MultiKeyDisabledUntil == nil {
-				channel.ChannelInfo.MultiKeyDisabledUntil = make(map[int]int64)
-			}
-
-			currentStatus := channel.ChannelInfo.MultiKeyStatusList[keyIndex]
-			currentReason := channel.ChannelInfo.MultiKeyDisabledReason[keyIndex]
-			currentUntil := channel.ChannelInfo.MultiKeyDisabledUntil[keyIndex]
-			if currentStatus == common.ChannelStatusAutoDisabled && currentReason == reason && currentUntil == until {
-				return nil
-			}
-			channel.ChannelInfo.MultiKeyStatusList[keyIndex] = common.ChannelStatusAutoDisabled
-			channel.ChannelInfo.MultiKeyDisabledReason[keyIndex] = reason
-			channel.ChannelInfo.MultiKeyDisabledTime[keyIndex] = now
-			if until > 0 {
-				channel.ChannelInfo.MultiKeyDisabledUntil[keyIndex] = until
-			} else {
-				delete(channel.ChannelInfo.MultiKeyDisabledUntil, keyIndex)
-			}
-			if !hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
-				channel.Status = common.ChannelStatusAutoDisabled
-				info := channel.GetOtherInfo()
-				info["status_reason"] = "All keys are disabled"
-				info["status_time"] = now
-				channel.SetOtherInfo(info)
-			}
-			changed = true
-		}
-
-		if !changed {
-			return nil
-		}
-		return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
-			"channel_info": channel.ChannelInfo,
-			"other_info":   channel.OtherInfo,
-			"status":       channel.Status,
-		}).Error
+		return updates, nil
 	})
-	if err != nil || !changed {
-		return changed, err
+	shouldUpdateAbilities = shouldUpdateAbilities && written
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelId, status, err))
 	}
-
-	if previousStatus != channel.Status {
-		if err := UpdateAbilityStatus(channel.Id, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return changed, err
-		}
-		CacheUpdateChannelStatus(channel.Id, channel.Status)
-	}
-	channel.Keys = channel.GetKeys()
-	CacheUpdateChannel(&channel)
-	return changed, nil
+	return written
 }
 
-// RecoverExpiredChannelKeys re-enables only temporary auto-disabled keys whose
-// reset time has passed. Manual disables and permanent auto-disables are left
-// untouched.
-func RecoverExpiredChannelKeys(channelId int, now int64) (int, error) {
-	channelStatusLock.Lock()
-	defer channelStatusLock.Unlock()
-	pollingLock := GetChannelPollingLock(channelId)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
-
-	var (
-		channel        Channel
-		previousStatus int
-		recovered      int
-	)
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).First(&channel, "id = ?", channelId).Error; err != nil {
-			return err
-		}
-		if channel.Status == common.ChannelStatusManuallyDisabled {
-			return nil
-		}
-
-		previousStatus = channel.Status
-		keys := channel.GetKeys()
-		if !channel.ChannelInfo.IsMultiKey {
-			if channel.Status != common.ChannelStatusAutoDisabled || channel.ChannelInfo.AutoDisabledUntil <= 0 || channel.ChannelInfo.AutoDisabledUntil > now {
-				return nil
-			}
-			channel.Status = common.ChannelStatusEnabled
-			channel.ChannelInfo.AutoDisabledUntil = 0
-			info := channel.GetOtherInfo()
-			delete(info, "status_reason")
-			delete(info, "status_time")
-			channel.SetOtherInfo(info)
-			recovered = 1
-		} else {
-			if channel.ChannelInfo.MultiKeyDisabledUntil == nil || channel.ChannelInfo.MultiKeyStatusList == nil {
-				return nil
-			}
-			for keyIndex, until := range channel.ChannelInfo.MultiKeyDisabledUntil {
-				if until <= 0 || until > now || channel.ChannelInfo.MultiKeyStatusList[keyIndex] != common.ChannelStatusAutoDisabled {
-					continue
-				}
-				delete(channel.ChannelInfo.MultiKeyDisabledUntil, keyIndex)
-				delete(channel.ChannelInfo.MultiKeyStatusList, keyIndex)
-				delete(channel.ChannelInfo.MultiKeyDisabledReason, keyIndex)
-				delete(channel.ChannelInfo.MultiKeyDisabledTime, keyIndex)
-				recovered++
-			}
-			if recovered > 0 && channel.Status == common.ChannelStatusAutoDisabled && hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
-				info := channel.GetOtherInfo()
-				statusReason, _ := info["status_reason"].(string)
-				if statusReason == "" || statusReason == "All keys are disabled" {
-					channel.Status = common.ChannelStatusEnabled
-					delete(info, "status_reason")
-					delete(info, "status_time")
-					channel.SetOtherInfo(info)
-				}
-			}
-		}
-
-		if recovered == 0 {
-			return nil
-		}
-		return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
-			"channel_info": channel.ChannelInfo,
-			"other_info":   channel.OtherInfo,
-			"status":       channel.Status,
-		}).Error
-	})
-	if err != nil || recovered == 0 {
-		return recovered, err
+// channelPluginHasHook reports a task plugin channel whose plugin exports
+// hook. It reads the setting without GetSetting, which clears an invalid
+// stored setting.
+func channelPluginHasHook(ch *Channel, hook string) bool {
+	var setting dto.ChannelSettings
+	if ch.Type != constant.ChannelTypeTaskPlugin || ch.Setting == nil || common.UnmarshalJsonStr(*ch.Setting, &setting) != nil {
+		return false
 	}
-
-	if previousStatus != channel.Status {
-		if err := UpdateAbilityStatus(channel.Id, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return recovered, err
-		}
-		if channel.Status == common.ChannelStatusEnabled {
-			InitChannelCache()
-			return recovered, nil
-		}
-		CacheUpdateChannelStatus(channel.Id, channel.Status)
-	}
-	channel.Keys = channel.GetKeys()
-	CacheUpdateChannel(&channel)
-	return recovered, nil
+	plugin, ok := jsplugin.DefaultRegistry.Get(setting.TaskPluginKey)
+	return ok && plugin.HasProviderHook(hook)
 }
-
-// AutoDisableChannelKeys disables several exhausted keys with one database
-// write. Keys that were removed or already disabled while the caller was
-// checking balances are ignored. The channel itself is disabled only when no
-// enabled keys remain.
-func AutoDisableChannelKeys(channelId int, reasonsByKey map[string]string) (int, error) {
-	if len(reasonsByKey) == 0 {
-		return 0, nil
-	}
-
-	channelStatusLock.Lock()
-	defer channelStatusLock.Unlock()
-	pollingLock := GetChannelPollingLock(channelId)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
-
-	var (
-		channel        Channel
-		previousStatus int
-		disabledCount  int
-	)
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).First(&channel, "id = ?", channelId).Error; err != nil {
-			return err
-		}
-		if channel.Status != common.ChannelStatusEnabled || !channel.GetAutoBan() {
-			return nil
-		}
-
-		previousStatus = channel.Status
-		keys := channel.GetKeys()
-		if !channel.ChannelInfo.IsMultiKey {
-			reason, ok := reasonsByKey[strings.TrimSpace(channel.Key)]
-			if !ok {
-				return nil
-			}
-			channel.Status = common.ChannelStatusAutoDisabled
-			channel.ChannelInfo.AutoDisabledUntil = 0
-			info := channel.GetOtherInfo()
-			info["status_reason"] = reason
-			info["status_time"] = common.GetTimestamp()
-			channel.SetOtherInfo(info)
-			disabledCount = 1
-		} else {
-			if channel.ChannelInfo.MultiKeyStatusList == nil {
-				channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
-			}
-			if channel.ChannelInfo.MultiKeyDisabledReason == nil {
-				channel.ChannelInfo.MultiKeyDisabledReason = make(map[int]string)
-			}
-			if channel.ChannelInfo.MultiKeyDisabledTime == nil {
-				channel.ChannelInfo.MultiKeyDisabledTime = make(map[int]int64)
-			}
-
-			now := common.GetTimestamp()
-			for index, key := range keys {
-				reason, ok := reasonsByKey[strings.TrimSpace(key)]
-				if !ok {
-					continue
-				}
-				if status, exists := channel.ChannelInfo.MultiKeyStatusList[index]; exists && status != common.ChannelStatusEnabled {
-					continue
-				}
-				channel.ChannelInfo.MultiKeyStatusList[index] = common.ChannelStatusAutoDisabled
-				channel.ChannelInfo.MultiKeyDisabledReason[index] = reason
-				channel.ChannelInfo.MultiKeyDisabledTime[index] = now
-				delete(channel.ChannelInfo.MultiKeyDisabledUntil, index)
-				disabledCount++
-			}
-			if disabledCount > 0 && !hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
-				channel.Status = common.ChannelStatusAutoDisabled
-				info := channel.GetOtherInfo()
-				info["status_reason"] = "All keys are disabled"
-				info["status_time"] = now
-				channel.SetOtherInfo(info)
-			}
-		}
-
-		if disabledCount == 0 {
-			return nil
-		}
-		return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
-			"channel_info": channel.ChannelInfo,
-			"other_info":   channel.OtherInfo,
-			"status":       channel.Status,
-		}).Error
-	})
-	if err != nil || disabledCount == 0 {
-		return disabledCount, err
-	}
-
-	if previousStatus != channel.Status {
-		if err := UpdateAbilityStatus(channel.Id, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return disabledCount, err
-		}
-		CacheUpdateChannelStatus(channel.Id, channel.Status)
-	}
-	channel.Keys = channel.GetKeys()
-	CacheUpdateChannel(&channel)
-	return disabledCount, nil
-}
-
-// EnableChannelKeys re-enables several keys with one database write, undoing an
-// earlier automatic disable (permanent or lease-based). Keys that were removed
-// or already enabled while the caller was probing are ignored, and a manually
-// disabled channel is never touched. The channel itself is re-enabled only when
-// it was auto-disabled and at least one key is usable again.
-// EnableChannelKeys 重新启用给定的 key，包含 status=2（手动禁用）的那些 —— 这是
-// 管理侧批量启用的语义。
-func EnableChannelKeys(channelId int, keysToEnable []string) (int, error) {
-	return enableChannelKeys(channelId, keysToEnable, false)
-}
-
-// EnableAutoDisabledChannelKeys 只重新启用 status=3（自动禁用）的 key，绝不碰
-// status=2（手动禁用）—— 定时任务不该推翻人工决定。
-func EnableAutoDisabledChannelKeys(channelId int, keysToEnable []string) (int, error) {
-	return enableChannelKeys(channelId, keysToEnable, true)
-}
-
-func enableChannelKeys(channelId int, keysToEnable []string, autoDisabledOnly bool) (int, error) {
-	if len(keysToEnable) == 0 {
-		return 0, nil
-	}
-
-	channelStatusLock.Lock()
-	defer channelStatusLock.Unlock()
-	pollingLock := GetChannelPollingLock(channelId)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
-
-	targets := make(map[string]struct{}, len(keysToEnable))
-	for _, key := range keysToEnable {
-		targets[strings.TrimSpace(key)] = struct{}{}
-	}
-
-	var (
-		channel        Channel
-		previousStatus int
-		enabledCount   int
-	)
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).First(&channel, "id = ?", channelId).Error; err != nil {
-			return err
-		}
-		if channel.Status == common.ChannelStatusManuallyDisabled {
-			return nil
-		}
-
-		previousStatus = channel.Status
-		keys := channel.GetKeys()
-		if !channel.ChannelInfo.IsMultiKey {
-			if _, ok := targets[strings.TrimSpace(channel.Key)]; !ok {
-				return nil
-			}
-			if channel.Status != common.ChannelStatusAutoDisabled {
-				return nil
-			}
-			channel.Status = common.ChannelStatusEnabled
-			channel.ChannelInfo.AutoDisabledUntil = 0
-			info := channel.GetOtherInfo()
-			delete(info, "status_reason")
-			delete(info, "status_time")
-			channel.SetOtherInfo(info)
-			enabledCount = 1
-		} else {
-			for index, key := range keys {
-				if _, ok := targets[strings.TrimSpace(key)]; !ok {
-					continue
-				}
-				status, exists := channel.ChannelInfo.MultiKeyStatusList[index]
-				if !exists || status == common.ChannelStatusEnabled {
-					continue
-				}
-				if autoDisabledOnly && status != common.ChannelStatusAutoDisabled {
-					continue
-				}
-				// 还在自愈冷却期里的 key 别提前放回来：那类禁用（如上游 429 触发的
-				// 定时禁用）和「余额不足」是两回事，等它自己到期。
-				if autoDisabledOnly {
-					if until, ok := channel.ChannelInfo.MultiKeyDisabledUntil[index]; ok && until > common.GetTimestamp() {
-						continue
-					}
-				}
-				delete(channel.ChannelInfo.MultiKeyStatusList, index)
-				delete(channel.ChannelInfo.MultiKeyDisabledReason, index)
-				delete(channel.ChannelInfo.MultiKeyDisabledTime, index)
-				delete(channel.ChannelInfo.MultiKeyDisabledUntil, index)
-				enabledCount++
-			}
-			if enabledCount > 0 && channel.Status == common.ChannelStatusAutoDisabled && hasEnabledMultiKey(keys, channel.ChannelInfo.MultiKeyStatusList) {
-				info := channel.GetOtherInfo()
-				statusReason, _ := info["status_reason"].(string)
-				if statusReason == "" || statusReason == "All keys are disabled" {
-					channel.Status = common.ChannelStatusEnabled
-					delete(info, "status_reason")
-					delete(info, "status_time")
-					channel.SetOtherInfo(info)
-				}
-			}
-		}
-
-		if enabledCount == 0 {
-			return nil
-		}
-		return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
-			"channel_info": channel.ChannelInfo,
-			"other_info":   channel.OtherInfo,
-			"status":       channel.Status,
-		}).Error
-	})
-	if err != nil || enabledCount == 0 {
-		return enabledCount, err
-	}
-
-	if previousStatus != channel.Status {
-		if err := UpdateAbilityStatus(channel.Id, channel.Status == common.ChannelStatusEnabled); err != nil {
-			return enabledCount, err
-		}
-		if channel.Status == common.ChannelStatusEnabled {
-			InitChannelCache()
-			return enabledCount, nil
-		}
-		CacheUpdateChannelStatus(channel.Id, channel.Status)
-	}
-	channel.Keys = channel.GetKeys()
-	CacheUpdateChannel(&channel)
-	return enabledCount, nil
-}
-
-// ===== CUSTOM START: Dahl key 维护快照 =====
-// UpdateChannelKeyHealth persists the maintenance snapshot for a multi-key
-// channel. It reads the row again under the channel locks so a concurrent
-// status change is never overwritten by a stale in-memory Channel value, and
-// writes only channel_info instead of rewriting the (potentially very large)
-// key column.
-func UpdateChannelKeyHealth(channelId int, health map[string]ChannelKeyHealth) error {
-	channelStatusLock.Lock()
-	defer channelStatusLock.Unlock()
-	pollingLock := GetChannelPollingLock(channelId)
-	pollingLock.Lock()
-	defer pollingLock.Unlock()
-
-	var channel Channel
-	if len(health) == 0 {
-		health = nil
-	}
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).First(&channel, "id = ?", channelId).Error; err != nil {
-			return err
-		}
-		channel.ChannelInfo.MultiKeyHealth = health
-		return tx.Model(&channel).Select("channel_info").Updates(channel).Error
-	})
-	if err != nil {
-		return err
-	}
-	channel.Keys = channel.GetKeys()
-	CacheUpdateChannel(&channel)
-	return nil
-}
-
-// ===== CUSTOM END =====
 
 func EnableChannelByTag(tag string) error {
 	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
 	if err != nil {
 		return err
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	err = UpdateAbilityStatusByTag(tag, true)
 	return err
 }
@@ -1367,6 +1015,7 @@ func DisableChannelByTag(tag string) error {
 	if err != nil {
 		return err
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	err = UpdateAbilityStatusByTag(tag, false)
 	return err
 }
@@ -1408,6 +1057,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	if err != nil {
 		return err
 	}
+	defer BumpSyncTopic(SyncTopicChannels)
 	if shouldReCreateAbilities {
 		channels, err := GetChannelsByTag(updatedTag, false, false)
 		if err == nil {
@@ -1449,6 +1099,9 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 
 func DeleteDisabledChannel() (int64, error) {
 	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
+	if result.Error == nil {
+		BumpSyncTopic(SyncTopicChannels)
+	}
 	return result.RowsAffected, result.Error
 }
 
@@ -1549,11 +1202,6 @@ func (channel *Channel) ValidateSettings() error {
 			return err
 		}
 	}
-	// ===== CUSTOM START: 渠道级上游错误改写规则校验 =====
-	if err := channelOtherSettings.ValidateErrorRewrite(); err != nil {
-		return err
-	}
-	// ===== CUSTOM END =====
 	if constant.IsAdvancedCustomChannel(channel.Type) && channelOtherSettings.UpstreamModelUpdateCheckEnabled {
 		if _, ok := channelOtherSettings.AdvancedCustom.ModelListRoute(); !ok {
 			return fmt.Errorf("advanced custom channels require a %s route when upstream model update checks are enabled", dto.AdvancedCustomModelListPath)
@@ -1569,7 +1217,9 @@ func (channel *Channel) GetSetting() dto.ChannelSettings {
 		if err != nil {
 			common.SysLog(common.LogText("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
 			channel.Setting = nil // 清空设置以避免后续错误
-			_ = channel.Save()    // 保存修改
+			// Only the cleared column is written: the rest of this copy, its key
+			// included, may be older than the stored channel.
+			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("setting", nil).Error
 		}
 	}
 	return setting
@@ -1591,7 +1241,8 @@ func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {
 		if err != nil {
 			common.SysLog(common.LogText("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
 			channel.OtherSettings = "{}" // 清空设置以避免后续错误
-			_ = channel.Save()           // 保存修改
+			// Only the cleared column is written, as in GetSetting.
+			_ = DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("settings", channel.OtherSettings).Error
 		}
 	}
 	if preset := common.GetAdvancedCustomPreset(channel.Type); preset != nil {
@@ -1651,8 +1302,9 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 		return err
 	}
 
-	// update ability status
-	channels, err := GetChannelsByIds(ids)
+	// Read our uncommitted tag changes before rebuilding abilities.
+	var channels []*Channel
+	err = tx.Where("id in (?)", ids).Find(&channels).Error
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -1667,7 +1319,11 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 	}
 
 	// 提交事务
-	return tx.Commit().Error
+	if err = tx.Commit().Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicChannels)
+	return nil
 }
 
 // CountAllChannels returns total channels in DB
@@ -1696,33 +1352,6 @@ func GetChannelsByType(startIdx int, num int, idSort bool, channelType int) ([]*
 		order = "id desc"
 	}
 	err := DB.Where("type = ?", channelType).Order(order).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
-	return channels, err
-}
-
-// GetEnabledChannelsWithKeysByType returns enabled channels of a provider type
-// with their keys loaded. Balance maintenance jobs use this to avoid an N+1
-// query for multi-key channels.
-func GetEnabledChannelsWithKeysByType(channelType int) ([]*Channel, error) {
-	var channels []*Channel
-	err := DB.Where("type = ? AND status = ?", channelType, common.ChannelStatusEnabled).
-		Order("id asc").Find(&channels).Error
-	return channels, err
-}
-
-// GetChannelsByTypeWithKeys returns full channel rows for maintenance jobs
-// that need to inspect per-key state, including disabled channels.
-func GetChannelsByTypeWithKeys(channelType int) ([]*Channel, error) {
-	var channels []*Channel
-	err := DB.Where("type = ?", channelType).Order("id asc").Find(&channels).Error
-	return channels, err
-}
-
-// GetChannelsWithKeys returns every channel row with its keys loaded, including
-// disabled ones. Provider maintenance jobs that identify their targets by base
-// URL rather than by channel type use this instead of the type-scoped variants.
-func GetChannelsWithKeys() ([]*Channel, error) {
-	var channels []*Channel
-	err := DB.Order("id asc").Find(&channels).Error
 	return channels, err
 }
 
