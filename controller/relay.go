@@ -24,6 +24,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -160,6 +161,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		newAPIError = types.NewError(err, types.ErrorCodeGenRelayInfoFailed)
 		return
 	}
+	responseModel := relayInfo.OriginModelName
+	if compactRequest, ok := request.(*dto.OpenAIResponsesCompactionRequest); ok {
+		responseModel = compactRequest.Model
+	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
 	defer func() {
@@ -231,6 +236,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
 		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
+		finishResponseModel := relaycommon.WrapResponseModelWriter(c, responseModel, relayFormat)
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
 			newAPIError = relay.WssHelper(c, relayInfo)
@@ -241,6 +247,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		default:
 			newAPIError = relayHandler(c, relayInfo)
 		}
+		finishResponseModel()
 		finishReply()
 
 		if newAPIError == nil {

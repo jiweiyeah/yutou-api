@@ -341,6 +341,7 @@ const SENSITIVE_FORM_FIELDS = [
   'http_protocol',
   'http2_connection_shards',
   'tls_insecure_skip_verify',
+  'response_model_name',
   'no_charge_empty_failure',
   'pass_through_body_enabled',
   'responses_websocket_enabled',
@@ -2335,6 +2336,32 @@ export function ChannelMutateDrawer({
             <Switch
               disabled={sensitiveLocked}
               checked={field.value}
+              onCheckedChange={field.onChange}
+            />
+          </FormControl>
+        </FormItem>
+      )}
+    />
+  )
+
+  const responseModelNameFields = (
+    <FormField
+      control={form.control}
+      name='response_model_name'
+      render={({ field }) => (
+        <FormItem className='flex items-center justify-between gap-4 px-4 py-3'>
+          <div className='min-w-0 space-y-0.5'>
+            <FormLabel>{t('Use request model name in responses')}</FormLabel>
+            <FormDescription>
+              {t(
+                'Return the model name requested by the client in JSON and streaming responses, including Chat Completions, Messages and Responses.'
+              )}
+            </FormDescription>
+          </div>
+          <FormControl>
+            <Switch
+              disabled={sensitiveLocked}
+              checked={field.value === true}
               onCheckedChange={field.onChange}
             />
           </FormControl>
@@ -5080,6 +5107,7 @@ export function ChannelMutateDrawer({
                 {httpProtocolFields}
                 {httpShardsFields}
                 {tlsInsecureSkipVerifyFields}
+                {responseModelNameFields}
               </fieldset>
             </div>
             {upstreamModelDetectionFields}

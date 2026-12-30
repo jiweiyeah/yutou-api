@@ -1855,6 +1855,36 @@ test('an Ollama channel marks a saved OpenAI-compatible chat setting in Request 
   })
 })
 
+test.each([false, true])(
+  'the response model switch loads and saves the opposite of its stored enabled state (%s)',
+  async (enabled) => {
+    editingChannel = {
+      ...editingChannel,
+      setting: enabled ? '{"response_model_name":true}' : '{}',
+    }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    const otherTab = screen.getByRole('tab', { name: /Other Settings/ })
+    await user.click(otherTab)
+    const toggle = screen.getByRole('switch', {
+      name: 'Use request model name in responses',
+    })
+    expect(toggle).toHaveAttribute('aria-checked', String(enabled))
+    await user.click(toggle)
+    expect(toggle).toHaveAttribute('aria-checked', String(!enabled))
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const payload = put.mock.calls[0]?.[1] as { setting: string }
+    expect(JSON.parse(payload.setting).response_model_name).toBe(
+      enabled ? undefined : true
+    )
+  }
+)
+
 test('a saved upstream TLS verification skip marks Other Settings and turning it off saves the setting without it', async () => {
   editingChannel = {
     ...editingChannel,

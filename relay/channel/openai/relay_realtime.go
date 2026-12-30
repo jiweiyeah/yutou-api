@@ -26,6 +26,10 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	info.IsStream = true
 	clientConn := info.ClientWs
 	targetConn := info.TargetWs
+	var responseModel *relaycommon.ResponseModelRewriter
+	if info.ChannelSetting.ResponseModelName && info.OriginModelName != "" {
+		responseModel = relaycommon.NewResponseModelRewriter(info.OriginModelName, types.RelayFormatOpenAIRealtime)
+	}
 
 	clientClosed := make(chan struct{})
 	targetClosed := make(chan struct{})
@@ -43,6 +47,9 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	writeClient := func(message []byte) error {
 		clientWriteMu.Lock()
 		defer clientWriteMu.Unlock()
+		if responseModel != nil {
+			message = responseModel.Rewrite(message)
+		}
 		return helper.WssString(c, clientConn, string(message))
 	}
 	writeTarget := func(message []byte) error {

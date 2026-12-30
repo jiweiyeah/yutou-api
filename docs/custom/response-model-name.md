@@ -1,6 +1,6 @@
 # 渠道响应模型名
 
-新版前端：渠道 → 编辑 → 高级设置 → 渠道额外设置 → **响应使用请求模型名**。
+新版前端：渠道 → 编辑 → 其他设置 → 渠道额外设置 → **响应使用请求模型名**。
 
 该开关默认关闭，保存在渠道 `setting` JSON 的 `response_model_name` 字段中。开启后，响应中的模型标识使用客户端请求的名称。例如：
 
@@ -39,17 +39,17 @@ HTTP 处理统一位于同步 relay 输出出口，适用于各提供商及协�
 
 SSE 按完整事件处理并立即交给原有输出流程，不缓存完整回答。事件名称、ID、结束标记和心跳保持有效。普通 JSON 必要时暂存跨写入的片段，回写时清除失效的 Content-Length。
 
-后端回归测试覆盖模型字段、内容和用量保留、关闭行为、跨写入 JSON/SSE、CRLF、多行 SSE、二进制、错误、重试切换及 HTTP 报文长度。前端测试覆盖新建、重新打开和关闭开关后的保存。
+后端回归测试覆盖模型字段、内容和用量保留、关闭行为、跨写入 JSON/SSE、CRLF、多行 SSE、二进制、错误、重试切换及 HTTP 报文长度。前端测试覆盖默认关闭、已有配置回显，以及打开和关闭后的保存。
 
 ```sh
-go test ./relay/... ./controller ./dto ./service/relayconvert/...
+go test ./relay/common -run TestResponseModel
 go test -race ./relay/common -run TestResponseModel
 ```
 
-在 `web/default/` 执行：
+在 `web/` 执行：
 
 ```sh
-bun test src/features/channels/lib/channel-form.test.ts
-bun run typecheck
+bun run test src/features/channels
+bun check -b
 bun run build
 ```
